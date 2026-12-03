@@ -10,6 +10,8 @@ New installations are set up manually, see README.md.
 
 import os
 import gzip
+import shutil
+import tempfile
 import re
 import json
 import time
@@ -387,53 +389,88 @@ Im Installationsordner ({base_path}) ausführen:
   cd {base_path}
   B=backups/{name}
 
-  # 1. Alles stoppen (mit Talk HPB bei allen docker-compose-Befehlen
-  #    -f docker-compose.yml -f docker-compose.talk-hpb.yml angeben)
-  docker compose down
+  C="{compose}"
+
+  # 1. Alles stoppen
+  $C down
 
   # 2. Version zurücksetzen und Image bauen
   sed -i 's/^NEXTCLOUD_VERSION=.*/NEXTCLOUD_VERSION={version}/' nextcloud.env
-  docker compose build nextcloud-fpm nextcloud-cron
+  $C build nextcloud-fpm nextcloud-cron
 
   # 3. Code und Konfiguration zurückspielen (data/ bleibt unberührt). Läuft im
   #    Nextcloud-Image, damit die Dateien wieder www-data gehören.
-  docker compose run --rm --no-deps -v "$PWD/$B:/backup:ro" --entrypoint sh nextcloud-fpm \\
+  $C run --rm --no-deps -v "$PWD/$B:/backup:ro" --entrypoint sh nextcloud-fpm \\
     -c 'cd /var/www/html && find . -mindepth 1 -maxdepth 1 ! -name data -exec rm -rf {{}} + && tar xzf /backup/files.tar.gz \\
         && find . -mindepth 1 -maxdepth 1 ! -name data -exec chown -R www-data:www-data {{}} + && chown www-data:www-data .'
 
   # 4. Datenbank zurückspielen
-  docker compose up -d nextcloud-postgres
-  sleep 10
+  $C up -d nextcloud-postgres
+  until docker exec nextcloud-postgres sh -c 'pg_isready -U "$POSTGRES_USER"' >/dev/null 2>&1; do sleep 2; done
   docker exec nextcloud-postgres sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
-  gunzip -c $B/database.sql.gz | docker exec -i nextcloud-postgres sh -c 'psql -q -U "$POSTGRES_USER" "$POSTGRES_DB"' > /dev/null
+  gunzip -c $B/database.sql.gz | docker exec -i nextcloud-postgres sh -c 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"' > /dev/null
 
   # 5. Starten und Wartungsmodus beenden (das Backup wurde im Wartungsmodus erstellt)
-  docker compose up -d
+  $C up -d
   until docker exec --user www-data nextcloud-fpm php occ status >/dev/null 2>&1; do sleep 5; done
   docker exec --user www-data nextcloud-fpm php occ maintenance:mode --off
   docker exec --user www-data nextcloud-fpm php occ status
 """
 
 
-def stream_to_file(cmd, target, compress=False):
+def stream_to_file(cmd, target, compress=False, ok_codes=(0,)):
     """Runs cmd and writes its stdout (gzip-compressed if compress) to target. Returns (ok, error)."""
+    proc = None
     try:
-        with open(target, "wb") as raw:
+        with tempfile.TemporaryFile() as err_file, open(target, "wb") as raw:
             os.chmod(target, 0o600)
             out = gzip.GzipFile(fileobj=raw, mode="wb") if compress else raw
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # stderr goes to a file so a chatty command cannot block on a full pipe
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_file)
             written = 0
             for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
                 out.write(chunk)
                 written += len(chunk)
-            stderr = proc.stderr.read()
             if compress:
                 out.close()
-        if proc.wait() != 0 or written == 0:
-            return False, stderr.decode(errors="replace").strip() or "empty output"
+            code = proc.wait()
+            err_file.seek(0)
+            stderr = err_file.read().decode(errors="replace").strip()
+        if code not in ok_codes or written == 0:
+            return False, stderr or "empty output"
         return True, ""
     except OSError as e:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
         return False, str(e)
+
+
+def container_output(container, *cmd):
+    """Runs a command in a container and returns its stdout, or None on failure."""
+    result = subprocess.run(["docker", "exec", container, *cmd],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def estimate_backup_bytes():
+    """Uncompressed size of the database plus /var/www/html without data/ (upper bound), or None."""
+    db = container_output("nextcloud-postgres", "sh", "-c",
+                          'psql -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select pg_database_size(current_database())"')
+    files = container_output("nextcloud-fpm", "du", "-sb", "--exclude=./data", "/var/www/html")
+    try:
+        return int(db) + int(files.split()[0])
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def maintenance_enabled():
+    """True/False for the maintenance mode, None if Nextcloud does not answer."""
+    result = occ("nextcloud-fpm", "status", "--output=json", capture=True)
+    try:
+        return bool(json.loads(result.stdout).get("maintenance"))
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 def backup_installation(base_path, version):
@@ -446,36 +483,64 @@ def backup_installation(base_path, version):
     files match. Returns True on success.
     """
     version = version.replace("-fpm", "")
+    backups_root = os.path.join(base_path, "backups")
+    os.makedirs(backups_root, exist_ok=True)
+
+    needed = estimate_backup_bytes()
+    free = shutil.disk_usage(backups_root).free
+    if needed is not None and free < needed + 1024 ** 3:
+        console.print(f"[bright_red]Not enough disk space for the backup: {free / 1024 ** 3:.1f} GB free, "
+                      f"up to {needed / 1024 ** 3:.1f} GB (+1 GB reserve) needed in {backups_root}.[/bright_red]")
+        console.print("[bright_yellow]Delete old folders in backups/ and try again.[/bright_yellow]")
+        return False
+
+    was_in_maintenance = maintenance_enabled()
+    if was_in_maintenance is None:
+        console.print("[bright_red]Nextcloud does not answer (occ status) – cannot create a consistent backup.[/bright_red]")
+        return False
+    if was_in_maintenance:
+        console.print("[bright_yellow]Nextcloud is already in maintenance mode, it stays that way.[/bright_yellow]")
+    elif occ("nextcloud-fpm", "maintenance:mode", "--on").returncode != 0:
+        console.print("[bright_red]Could not enable maintenance mode – backup aborted.[/bright_red]")
+        return False
+
     stamp = time.strftime("%Y%m%d-%H%M%S")
     name = f"{stamp}-{version}"
-    backup_dir = os.path.join(base_path, "backups", name)
+    backup_dir = os.path.join(backups_root, name)
     os.makedirs(backup_dir, mode=0o700, exist_ok=True)
     console.print(f"[bright_blue]Creating backup in {backup_dir} (maintenance mode on)...[/bright_blue]")
-
-    occ("nextcloud-fpm", "maintenance:mode", "--on")
     try:
         ok, err = stream_to_file(
             ["docker", "exec", "nextcloud-postgres", "sh", "-c",
              'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'],
             os.path.join(backup_dir, "database.sql.gz"), compress=True)
         if ok:
+            # tar exit code 1 = "file changed as we read it", harmless in maintenance mode
             ok, err = stream_to_file(
                 ["docker", "exec", "nextcloud-fpm", "tar", "-C", "/var/www/html",
                  "--exclude=./data", "-czf", "-", "."],
-                os.path.join(backup_dir, "files.tar.gz"))
+                os.path.join(backup_dir, "files.tar.gz"), ok_codes=(0, 1))
     finally:
-        occ("nextcloud-fpm", "maintenance:mode", "--off")
+        if not was_in_maintenance and occ("nextcloud-fpm", "maintenance:mode", "--off").returncode != 0:
+            console.print("[bright_red]Could not disable maintenance mode! Run: "
+                          "docker exec --user www-data nextcloud-fpm php occ maintenance:mode --off[/bright_red]")
 
     if not ok:
         console.print(f"[bright_red]Backup failed: {err}[/bright_red]")
-        subprocess.run(["rm", "-rf", backup_dir])
+        shutil.rmtree(backup_dir, ignore_errors=True)
         return False
+    compose = " ".join(compose_base_cmd(base_path))
     with open(os.path.join(backup_dir, "RESTORE.txt"), "w") as f:
-        f.write(RESTORE_TEMPLATE.format(version=version, stamp=stamp, name=name,
+        f.write(RESTORE_TEMPLATE.format(version=version, stamp=stamp, name=name, compose=compose,
                                         base_path=os.path.abspath(base_path)))
     size = sum(os.path.getsize(os.path.join(backup_dir, n)) for n in os.listdir(backup_dir))
     console.print(f"[bright_green]Backup created ({size / 1024 / 1024:.0f} MB). "
                   f"Rollback instructions: {os.path.join(backup_dir, 'RESTORE.txt')}[/bright_green]")
+    others = sorted(d for d in os.listdir(backups_root)
+                    if d != name and os.path.isdir(os.path.join(backups_root, d)))
+    if len(others) >= 3:
+        console.print(f"[bright_yellow]{len(others) + 1} backups in {backups_root}. "
+                      f"Old ones are not deleted automatically, e.g.: rm -rf {os.path.join(backups_root, others[0])}[/bright_yellow]")
     return True
 
 

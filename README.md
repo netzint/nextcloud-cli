@@ -244,7 +244,8 @@ den Wartungsmodus, damit Datenbank und Dateien zusammenpassen. Ergebnis in
 
 Die **Benutzerdateien** (`data/nc_data/data`) sind nicht enthalten. Updates verändern sie
 nicht, gegen Plattenschäden braucht es trotzdem ein eigenes Backup (z. B. Snapshot der VM).
-Alte Backups werden nicht automatisch gelöscht; bei Bedarf `backups/` aufräumen.
+Vorher wird geprüft, ob genug Platz frei ist. Alte Backups werden nicht automatisch gelöscht;
+ab vier Backups weist das Skript darauf hin. War Nextcloud schon im Wartungsmodus, bleibt es dabei.
 
 Zurückgehen: `cat backups/<ordner>/RESTORE.txt` und die Befehle der Reihe nach ausführen.
 Der Ablauf wurde mit einem Update 30 → 31 und Rückkehr auf 30 getestet.
