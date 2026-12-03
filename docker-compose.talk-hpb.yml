@@ -3,16 +3,19 @@
 #
 # Setup:
 # 1. Copy talk-hpb.env.example to talk-hpb.env
-# 2. Run: ./configure_talk_hpb.sh --generate-secrets --update-nginx
-# 3. Start: docker compose -f docker-compose.yml -f docker-compose.talk-hpb.yml up -d
-# 4. Restart nginx: docker compose restart nextcloud-nginx
+# 2. Run: ./configure_talk_hpb.sh   (secrets, containers, Talk settings)
+#
+# nginx: talk-hpb.conf is mounted into /etc/nginx/nextcloud.d/ and included by
+# nginx.conf. nginx.conf itself is mounted from the repo so the include also
+# works with an older nextcloud-nginx image. Neither file is modified locally,
+# so `git pull` stays conflict-free.
 
 services:
-  # Override nginx to mount config file (enables runtime changes)
   nextcloud-nginx:
     volumes:
       - ./data/nc_data:/var/www/html:z
       - ./nextcloud-nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nextcloud-nginx/talk-hpb.conf:/etc/nginx/nextcloud.d/talk-hpb.conf:ro
 
   nextcloud-talk-hpb:
     container_name: nextcloud-talk-hpb

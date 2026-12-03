@@ -42,7 +42,7 @@ fi
 # Domain aus nextcloud.env holen falls vorhanden
 if [ -f "./nextcloud.env" ]; then
     # Versuche verschiedene Quellen für die Domain
-    NC_DOMAIN_FROM_ENV=$(grep -E "^NEXTCLOUD_TRUSTED_DOMAINS=" ./nextcloud.env | cut -d'=' -f2 | head -1)
+    NC_DOMAIN_FROM_ENV=$(grep -E "^NEXTCLOUD_TRUSTED_DOMAINS=" ./nextcloud.env | head -1 | cut -d'=' -f2- | tr -d "\"'" | awk '{print $1}')
 
     # Falls nextcloud.local oder leer, versuche NEXTCLOUD_URL
     if [ -z "$NC_DOMAIN_FROM_ENV" ] || [ "$NC_DOMAIN_FROM_ENV" = "nextcloud.local" ]; then
@@ -106,53 +106,30 @@ log "Domain: $NC_DOMAIN"
 log "Secrets generiert"
 
 # ============================================================================
-# SCHRITT 3: Nginx-Konfiguration aktualisieren
+# SCHRITT 3: Nginx-Konfiguration prüfen
 # ============================================================================
+# Die Signaling-Location liegt in nextcloud-nginx/talk-hpb.conf und wird über
+# docker-compose.talk-hpb.yml eingebunden. Ältere Versionen dieses Skripts haben
+# sie direkt in nginx.conf eingefügt; das würde jetzt doppelt greifen und
+# git pull blockieren, deshalb wird nginx.conf in dem Fall zurückgesetzt.
 NGINX_CONF="./nextcloud-nginx/nginx.conf"
 
-if [ ! -f "$NGINX_CONF" ]; then
-    error "nginx.conf nicht gefunden: $NGINX_CONF"
-fi
+[ -f "./nextcloud-nginx/talk-hpb.conf" ] || error "nextcloud-nginx/talk-hpb.conf nicht gefunden!"
+[ -f "$NGINX_CONF" ] || error "nginx.conf nicht gefunden: $NGINX_CONF"
 
 if grep -q "standalone-signaling" "$NGINX_CONF"; then
-    log "Nginx HPB-Config bereits vorhanden"
-else
-    info "Füge HPB-Config zu nginx.conf hinzu..."
-
+    info "Entferne alte HPB-Einträge aus nginx.conf..."
     cp "$NGINX_CONF" "${NGINX_CONF}.bak"
-
-    # Temporäre Datei mit HPB-Config
-    HPB_TMP=$(mktemp)
-    cat > "$HPB_TMP" << 'HPBCONF'
-
-        # Talk HPB Signaling (WebSocket)
-        location /standalone-signaling/ {
-            proxy_pass http://nextcloud-talk-hpb:8081/;
-            proxy_http_version 1.1;
-            proxy_set_header Upgrade $http_upgrade;
-            proxy_set_header Connection "upgrade";
-            proxy_set_header Host $host;
-            proxy_set_header X-Real-IP $remote_addr;
-            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
-            proxy_read_timeout 3600s;
-            proxy_buffering off;
-        }
-
-HPBCONF
-
-    # Mit awk einfügen (funktioniert auf Linux und macOS)
-    awk -v hpb="$(cat "$HPB_TMP")" '
-        /location \/ \{/ && !done {
-            print hpb
-            done=1
-        }
-        {print}
-    ' "${NGINX_CONF}.bak" > "$NGINX_CONF"
-
-    rm -f "$HPB_TMP"
-    log "Nginx-Config aktualisiert"
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git checkout -- "$NGINX_CONF" 2>/dev/null; then
+        log "nginx.conf auf Repo-Stand zurückgesetzt (Sicherung: ${NGINX_CONF}.bak)"
+    else
+        error "nginx.conf enthält alte HPB-Einträge. Bitte den Block 'location /standalone-signaling/' entfernen."
+    fi
 fi
+
+grep -q "nextcloud.d/\*.conf" "$NGINX_CONF" || \
+    error "nginx.conf bindet /etc/nginx/nextcloud.d/*.conf nicht ein. Bitte 'git pull' ausführen."
+log "Nginx-Config bereit"
 
 # ============================================================================
 # SCHRITT 4: Container starten/neustarten
@@ -164,8 +141,9 @@ docker compose -f docker-compose.yml -f docker-compose.talk-hpb.yml up -d --forc
 docker-compose -f docker-compose.yml -f docker-compose.talk-hpb.yml up -d --force-recreate nextcloud-talk-hpb
 
 # Nginx neu starten (um neue Config zu laden)
-docker compose -f docker-compose.yml -f docker-compose.talk-hpb.yml restart nextcloud-nginx 2>/dev/null || \
-docker-compose -f docker-compose.yml -f docker-compose.talk-hpb.yml restart nextcloud-nginx
+# (neu erstellen, damit die Volumes aus docker-compose.talk-hpb.yml greifen)
+docker compose -f docker-compose.yml -f docker-compose.talk-hpb.yml up -d --force-recreate nextcloud-nginx 2>/dev/null || \
+docker-compose -f docker-compose.yml -f docker-compose.talk-hpb.yml up -d --force-recreate nextcloud-nginx
 
 log "Container gestartet"
 

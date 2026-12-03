@@ -5,3 +5,11 @@ nextcloud.env
 ldap.env
 /data
 /docker-compose.override.yml
+talk-hpb.env
+/logs
+/backups
+*.bak
+.DS_Store
+/.omc
+/venv
+__pycache__/

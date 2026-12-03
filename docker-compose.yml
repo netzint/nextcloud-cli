@@ -7,7 +7,11 @@ services:
       nextcloud-redis:
         condition: service_started
     entrypoint: /cron.sh
-    image: nextcloud:${NEXTCLOUD_VERSION}-fpm
+    build:
+      context: ./nextcloud-fpm
+      args:
+        NEXTCLOUD_VERSION: ${NEXTCLOUD_VERSION}
+    image: localhost/nextcloud-fpm-smb:${NEXTCLOUD_VERSION}-fpm
     restart: always
     volumes:
     - ./data/nc_data:/var/www/html:z
@@ -18,15 +22,25 @@ services:
         condition: service_healthy
       nextcloud-redis:
         condition: service_started
-    entrypoint:
-    - /bin/bash
-    - -c
-    - apt update && apt install smbclient libsmbclient-dev -y && pecl install smbclient
-      && docker-php-ext-enable smbclient ; /entrypoint.sh php-fpm
     env_file:
     - ./nextcloud.env
-    image: nextcloud:${NEXTCLOUD_VERSION}-fpm
+    build:
+      context: ./nextcloud-fpm
+      args:
+        NEXTCLOUD_VERSION: ${NEXTCLOUD_VERSION}
+    image: localhost/nextcloud-fpm-smb:${NEXTCLOUD_VERSION}-fpm
     restart: unless-stopped
+    healthcheck:
+      # fragt php-fpm direkt (ping.path in nextcloud-fpm/zz-tuning.conf). Lange
+      # start_period, weil der Container bei Updates erst den Code kopiert und
+      # die Datenbank migriert, bevor php-fpm startet.
+      test:
+      - CMD-SHELL
+      - SCRIPT_NAME=/fpm-ping SCRIPT_FILENAME=/fpm-ping REQUEST_METHOD=GET cgi-fcgi -bind -connect 127.0.0.1:9000 | grep -q pong
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15m
     volumes:
     - ./data/nc_data:/var/www/html:z
   nextcloud-nginx:
@@ -58,7 +72,7 @@ services:
       - CMD-SHELL
       - pg_isready -U nextcloud -d nextcloud -h 127.0.0.1 || exit 1
       timeout: 5s
-    image: postgres:16.8
+    image: postgres:${POSTGRES_VERSION:-16.16}
     restart: unless-stopped
     volumes:
     - ./data/nc_postgres:/var/lib/postgresql/data:Z
@@ -70,7 +84,7 @@ services:
     container_name: nextcloud-redis
     env_file:
     - ./nextcloud.env
-    image: redis:7.4.2
+    image: redis:${REDIS_VERSION:-7.4.12}
     restart: unless-stopped
     volumes:
     - ./data/nc_redis:/data
