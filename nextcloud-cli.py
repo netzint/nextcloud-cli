@@ -279,7 +279,8 @@ def resolve_image(base_path, service):
     if not image:
         return None
     env = {**read_env(os.path.join(base_path, "nextcloud.env")), **read_env(os.path.join(base_path, ".env"))}
-    return ENV_REF.sub(lambda m: env.get(m.group(1)) or os.environ.get(m.group(1)) or (m.group(2) or ""), image)
+    # same precedence as compose: shell environment first, then the env file, then the default
+    return ENV_REF.sub(lambda m: os.environ.get(m.group(1)) or env.get(m.group(1)) or (m.group(2) or ""), image)
 
 
 def set_service_tag(base_path, services, new_tag):
@@ -519,8 +520,11 @@ def remove_unused_nextcloud_images():
     try:
         client = docker.from_env()
         used = {c.attrs.get("Image") for c in client.containers.list(all=True)}
+        # only our local images and plain nextcloud:X.Y.Z-fpm (old layout / build base)
         old = [img for name in (NC_LOCAL_IMAGE, "nextcloud") for img in client.images.list(name=name)
-               if img.id not in used]
+               if img.id not in used
+               and all(t.startswith(NC_LOCAL_IMAGE + ":") or NC_FPM_TAG.match(t.split(":", 1)[1])
+                       for t in img.tags)]
     except Exception as e:
         console.print(f"[bright_yellow]Could not list images: {e}[/bright_yellow]")
         return
@@ -528,7 +532,7 @@ def remove_unused_nextcloud_images():
     if not old:
         return
     tags = [t for img in old for t in img.tags] or [img.short_id for img in old]
-    if not Confirm.ask(f"[bright_blue]Remove {len(old)} unused Nextcloud image(s) ({', '.join(tags)})?[/bright_blue]", default=True):
+    if not Confirm.ask(f"[bright_blue]Remove {len(old)} unused Nextcloud image(s) ({', '.join(tags)})?[/bright_blue]", default=False):
         return
     for ref in tags:
         try:
