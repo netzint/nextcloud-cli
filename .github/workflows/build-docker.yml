@@ -1,8 +1,9 @@
-name: Build docker image
+name: Build docker images
 
 on:
   push:
     branches: ["main"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -10,10 +11,10 @@ permissions:
   packages: write
 
 jobs:
-  docker:
+  nginx:
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.ref }}-docker
+      group: ${{ github.ref }}-docker-nginx
       cancel-in-progress: true
 
     steps:
@@ -25,7 +26,23 @@ jobs:
         with:
           driver: docker
 
+      - name: Build image for test
+        uses: docker/build-push-action@v6
+        with:
+          context: ./nextcloud-nginx/
+          file: ./nextcloud-nginx/Dockerfile
+          load: true
+          tags: nextcloud-nginx:test
+
+      - name: Test nginx configuration
+        run: |
+          docker run --rm --add-host nextcloud-fpm:127.0.0.1 nextcloud-nginx:test nginx -t
+          docker run --rm --add-host nextcloud-fpm:127.0.0.1 --add-host nextcloud-talk-hpb:127.0.0.1 \
+            -v "$PWD/nextcloud-nginx/talk-hpb.conf:/etc/nginx/nextcloud.d/talk-hpb.conf:ro" \
+            nextcloud-nginx:test nginx -t
+
       - name: Login to Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -36,13 +53,34 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/netzint/nextcloud-nginx
+          # latest + sha-<commit>, damit ein Rollback auf einen älteren Stand möglich ist
+          tags: |
+            type=raw,value=latest
+            type=sha
 
-      - name: Build docker container
+      - name: Push image
+        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: ./nextcloud-nginx/
           file: ./nextcloud-nginx/Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ghcr.io/netzint/nextcloud-nginx:latest
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  # Das FPM-Image wird auf den Servern lokal gebaut (passend zu NEXTCLOUD_VERSION).
+  # Hier wird nur geprüft, dass das Dockerfile mit der aktuellen Nextcloud baut.
+  fpm-build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Build nextcloud-fpm image
+        run: docker build --build-arg NEXTCLOUD_VERSION=stable -t nextcloud-fpm-smb:test ./nextcloud-fpm
+
+      - name: Check smbclient extension and FPM config
+        run: |
+          docker run --rm --entrypoint php nextcloud-fpm-smb:test -m | grep -qx smbclient
+          docker run --rm --entrypoint php-fpm nextcloud-fpm-smb:test -tt 2>&1 | grep "pm.max_children = 24"

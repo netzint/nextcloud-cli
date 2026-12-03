@@ -7,7 +7,11 @@ services:
       nextcloud-redis:
         condition: service_started
     entrypoint: /cron.sh
-    image: nextcloud:${NEXTCLOUD_VERSION}-fpm
+    build:
+      context: ./nextcloud-fpm
+      args:
+        NEXTCLOUD_VERSION: ${NEXTCLOUD_VERSION}
+    image: localhost/nextcloud-fpm-smb:${NEXTCLOUD_VERSION}-fpm
     restart: always
     volumes:
     - ./data/nc_data:/var/www/html:z
@@ -18,14 +22,13 @@ services:
         condition: service_healthy
       nextcloud-redis:
         condition: service_started
-    entrypoint:
-    - /bin/bash
-    - -c
-    - apt update && apt install smbclient libsmbclient-dev -y && pecl install smbclient
-      && docker-php-ext-enable smbclient ; /entrypoint.sh php-fpm
     env_file:
     - ./nextcloud.env
-    image: nextcloud:${NEXTCLOUD_VERSION}-fpm
+    build:
+      context: ./nextcloud-fpm
+      args:
+        NEXTCLOUD_VERSION: ${NEXTCLOUD_VERSION}
+    image: localhost/nextcloud-fpm-smb:${NEXTCLOUD_VERSION}-fpm
     restart: unless-stopped
     volumes:
     - ./data/nc_data:/var/www/html:z

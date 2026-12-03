@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-Netzint CLI – Nextcloud Installation and Update
+Netzint CLI – Nextcloud update
 
-Note: The generated files (docker-compose.yml, nextcloud.env, nginx.conf,
-Dockerfile, etc.) are created exactly as in the original.
+Updates an existing installation from this repository (docker-compose.yml +
+nextcloud.env) step by step to newer Nextcloud versions and optionally
+updates Postgres/Redis (within their major version) and the nginx image.
+New installations are set up manually, see README.md.
 """
 
 import os
 import re
 import json
 import time
-import secrets
 import requests
 import docker
 import yaml
@@ -20,9 +21,6 @@ from InquirerPy import prompt
 from rich.console import Console
 from rich.prompt import Prompt, Confirm
 
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
 console = Console()
 
 # ─── Constants ───────────────────────────────────────────────
@@ -30,21 +28,7 @@ console = Console()
 NEXTCLOUD_REPO = "library/nextcloud"
 POSTGRES_REPO  = "library/postgres"
 REDIS_REPO     = "library/redis"
-NGINX_REPO     = "library/nginx"
 MAX_PAGE = 100  # Maximum number of pages to load
-
-# ─── Utility Functions ─────────────────────────────────────────
-
-def generate_password():
-    """Generates a secure, random password."""
-    return secrets.token_hex(8)
-
-def maybe_container_name(base_name, version_str):
-    """
-    Returns a container name in the format 'nextcloud-{base_name}'.
-    The version information is not appended.
-    """
-    return f"nextcloud-{base_name}"
 
 # ─── Docker Hub Version Fetching ───────────────────────────────
 
@@ -102,378 +86,18 @@ def fetch_nextcloud_fpm_versions():
         console.print(f"[bright_red]Error fetching Nextcloud-FPM versions: {e}[/bright_red]")
         return []
 
-def fetch_semver_versions(docker_repo, max_count=10, filter_substrings=None):
-    """
-    Fetch valid SemVer tags from a Docker repository and return up to max_count
-    distinct major versions (sorted in descending order).
-    "latest" is never returned.
-    """
-    if filter_substrings is None:
-        filter_substrings = ["windows", "rc", "beta"]
-    all_versions = []
-    try:
-        page = 1
-        page_size = 50
-        while page <= MAX_PAGE and len(all_versions) < 100:
-            url = f"https://hub.docker.com/v2/repositories/{docker_repo}/tags?page_size={page_size}&page={page}"
-            resp = requests.get(url, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-            results = data.get("results", [])
-            if not results:
-                break
-            for item in results:
-                tag_name = item.get("name", "")
-                if any(sub in tag_name for sub in filter_substrings):
-                    continue
-                try:
-                    Version(tag_name)
-                    all_versions.append(tag_name)
-                except InvalidVersion:
-                    continue
-            if not data.get("next"):
-                break
-            page += 1
-        sorted_tags = sorted(set(all_versions), key=lambda x: Version(x), reverse=True)
-        distinct = {}
-        for tag in sorted_tags:
-            ver = Version(tag)
-            if ver.major not in distinct:
-                distinct[ver.major] = tag
-            if len(distinct) >= max_count:
-                break
-        final_list = list(distinct.values())
-        final_list = sorted(final_list, key=lambda x: Version(x), reverse=True)
-        return final_list
-    except Exception as e:
-        console.print(f"[bright_red]Error fetching versions for {docker_repo}: {e}[/bright_red]")
-        return []
+# ─── Menu ─────────────────────────────────────────────────────
 
-# ─── Postgres Healthcheck ───────────────────────────────────────
+def default_base_path():
+    """The directory of this script if it contains the installation, else /srv/docker/nextcloud/."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.path.exists(os.path.join(script_dir, "docker-compose.yml")):
+        return script_dir
+    return "/srv/docker/nextcloud/"
 
-def postgres_healthcheck(pg_user, pg_password):
-    """Robust healthcheck for Postgres using pg_isready."""
-    return {
-        "test": [
-            "CMD-SHELL",
-            f"pg_isready -U {pg_user} -d nextcloud -h 127.0.0.1 || exit 1"
-        ],
-        "interval": "10s",
-        "timeout": "5s",
-        "retries": 5,
-        "start_period": "20s"
-    }
-
-# ─── Base Path and Filesystem Setup ─────────────────────────────
-
-def prompt_base_path():
-    """Prompts the base path for Docker files (default: /srv/docker/nextcloud-cli/)."""
-    return Prompt.ask("[bright_blue]Please enter the base path for Docker files[/bright_blue]", default="/srv/docker/nextcloud-cli/")
-
-def setup_nginx_build_folder(base_path):
-    """
-    Sets up the Nginx build folder:
-      - Copies nginx.conf into the folder
-      - Creates a Dockerfile in the same folder.
-    """
-    target = os.path.join(base_path, "nextcloud-nginx")
-    try:
-        os.makedirs(target, exist_ok=True)
-    except Exception as e:
-        console.print(f"[bright_red]Error creating folder {target}: {e}[/bright_red]")
-        return
-
-    target_nginx_conf = os.path.join(target, "nginx.conf")
-    nginx_conf = getNginxConf()
-    try:
-        with open(target_nginx_conf, "w") as f:
-            f.write(nginx_conf)
-        console.print(f"[bright_green]nginx.conf copied to {target_nginx_conf}.[/bright_green]")
-    except Exception as e:
-        console.print(f"[bright_red]Error copying nginx.conf: {e}[/bright_red]")
-
-    dockerfile_path = os.path.join(target, "Dockerfile")
-    dockerfile_content = "FROM nginx:alpine\nCOPY nginx.conf /etc/nginx/nginx.conf\n"
-    try:
-        with open(dockerfile_path, "w") as f:
-            f.write(dockerfile_content)
-        console.print(f"[bright_green]Dockerfile created in {dockerfile_path}.[/bright_green]")
-    except Exception as e:
-        console.print(f"[bright_red]Error creating Dockerfile: {e}[/bright_red]")
-
-def create_local_directories(base_path):
-    """Creates the required local folders for Docker volumes."""
-    if Confirm.ask("[bright_blue]Create local folders for Docker volumes?[/bright_blue]", default=True):
-        dirs = [
-            base_path,
-            os.path.join(base_path, "data"),
-            os.path.join(base_path, "data", "nc_postgres"),
-            os.path.join(base_path, "data", "nc_redis"),
-            os.path.join(base_path, "data", "nc_html"),
-            os.path.join(base_path, "data", "nc_config"),
-            os.path.join(base_path, "data", "nc_custom_apps"),
-            os.path.join(base_path, "data", "nc_data"),
-            os.path.join(base_path, "data", "nginx_conf"),
-            os.path.join(base_path, "nextcloud-nginx")
-        ]
-        for d in dirs:
-            try:
-                os.makedirs(d, exist_ok=True)
-            except Exception as e:
-                console.print(f"[bright_red]Error creating folder {d}: {e}[/bright_red]")
-        console.print("[bright_green]Local folders created (if not already present).[/bright_green]")
-    else:
-        console.print("[bright_yellow]Please ensure that the folders exist![/bright_yellow]")
-
-def write_compose_file(compose_data, base_path):
-    """Writes the docker-compose.yml file in the base path."""
-    compose_file = os.path.join(base_path, "docker-compose.yml")
-    try:
-        with open(compose_file, "w") as f:
-            yaml.dump(compose_data, f, default_flow_style=False)
-        console.print(f"\n[bright_green]✅ Docker-compose file '{compose_file}' created![/bright_green]")
-    except Exception as e:
-        console.print(f"[bright_red]Error writing compose file: {e}[/bright_red]")
-
-def create_env_file(path, pg_pass, nc_db_user, nc_db_pass, redis_pass, nc_admin_user, nc_admin_pass):
-    """
-    Writes all sensitive data into the nextcloud.env file.
-    """
-    lines = [
-        "# nextcloud.env for Nextcloud-FPM + PostgreSQL + Redis + Nginx",
-        f"POSTGRES_PASSWORD={pg_pass}",
-        f"NEXTCLOUD_DB_USER={nc_db_user}",
-        f"POSTGRES_USER={nc_db_user}",
-        "POSTGRES_DB=nextcloud",
-        f"NEXTCLOUD_DB_PASSWORD={nc_db_pass}",
-        f"REDIS_PASS={redis_pass}",
-        f"NEXTCLOUD_ADMIN_USER={nc_admin_user}",
-        f"NEXTCLOUD_ADMIN_PASSWORD={nc_admin_pass}",
-        "NEXTCLOUD_TRUSTED_DOMAINS=",
-        "POSTGRES_HOST=nextcloud-postgres",
-        "REDIS_HOST=nextcloud-redis",
-        ""
-    ]
-    try:
-        with open(path, "w") as f:
-            f.write("\n".join(lines))
-        console.print(f"[bright_green]Created 'nextcloud.env' at {path} with all credentials.[/bright_green]")
-    except Exception as e:
-        console.print(f"[bright_red]Error creating env file: {e}[/bright_red]")
-
-def getNginxConf():
-    """Returns the content of nginx.conf as a placeholder."""
-    return r"""
-worker_processes auto;
-
-error_log  /var/log/nginx/error.log warn;
-pid        /var/run/nginx.pid;
-
-
-events {
-    worker_connections  1024;
-}
-
-
-http {
-    include mime.types;
-    default_type  application/octet-stream;
-    types {
-        text/javascript mjs;
-        application/wasm wasm;
-    }
-
-    log_format  main  '$remote_addr - $remote_user [$time_local] "$request" '
-                      '$status $body_bytes_sent "$http_referer" '
-                      '"$http_user_agent" "$http_x_forwarded_for"';
-
-    access_log  /var/log/nginx/access.log  main;
-
-    sendfile        on;
-    #tcp_nopush     on;
-
-    # Prevent nginx HTTP Server Detection
-    server_tokens   off;
-
-    keepalive_timeout  65;
-
-    # Set the `immutable` cache control options only for assets with a cache busting `v` argument
-    map $arg_v $asset_immutable {
-        "" "";
-    default ", immutable";
-    }
-
-    #gzip  on;
-
-    upstream php-handler {
-        server nextcloud-fpm:9000;
-    }
-
-    server {
-        listen 80;
-
-        # HSTS settings
-        # WARNING: Only add the preload option once you read about
-        # the consequences in https://hstspreload.org/. This option
-        # will add the domain to a hardcoded list that is shipped
-        # in all major browsers and getting removed from this list
-        # could take several months.
-        #add_header Strict-Transport-Security "max-age=15768000; includeSubDomains; preload;" always;
-
-        # set max upload size and increase upload timeout:
-        client_max_body_size 512M;
-        client_body_timeout 300s;
-        fastcgi_buffers 64 4K;
-
-        # The settings allows you to optimize the HTTP2 bandwidth.
-        # See https://blog.cloudflare.com/delivering-http-2-upload-speed-improvements/
-        # for tuning hints
-        client_body_buffer_size 512k;
-
-        # Enable gzip but do not remove ETag headers
-        gzip on;
-        gzip_vary on;
-        gzip_comp_level 4;
-        gzip_min_length 256;
-        gzip_proxied expired no-cache no-store private no_last_modified no_etag auth;
-        gzip_types application/atom+xml text/javascript application/javascript application/json application/ld+json application/manifest+json application/rss+xml application/vnd.geo+json application/vnd.ms-fontobject application/wasm application/x-font-ttf application/x-web-app-manifest+json application/xhtml+xml application/xml font/opentype image/bmp image/svg+xml image/x-icon text/cache-manifest text/css text/plain text/vcard text/vnd.rim.location.xloc text/vtt text/x-component text/x-cross-domain-policy;
-
-        # Pagespeed is not supported by Nextcloud, so if your server is built
-        # with the `ngx_pagespeed` module, uncomment this line to disable it.
-        #pagespeed off;
-
-        # HTTP response headers borrowed from Nextcloud `.htaccess`
-        add_header Referrer-Policy                      "no-referrer"       always;
-        add_header X-Content-Type-Options               "nosniff"           always;
-        add_header X-Frame-Options                      "SAMEORIGIN"        always;
-        add_header X-Permitted-Cross-Domain-Policies    "none"              always;
-        add_header X-Robots-Tag                         "noindex, nofollow" always;
-        add_header X-XSS-Protection                     "1; mode=block"     always;
-
-        # Remove X-Powered-By, which is an information leak
-        fastcgi_hide_header X-Powered-By;
-
-        # Path to the root of your installation
-        root /var/www/html;
-
-        # Specify how to handle directories -- specifying `/index.php$request_uri`
-        # here as the fallback means that Nginx always exhibits the desired behaviour
-        # when a client requests a path that corresponds to a directory that exists
-        # on the server. In particular, if that directory contains an index.php file,
-        # that file is correctly served; if it doesn't, then the request is passed to
-        # the front-end controller. This consistent behaviour means that we don't need
-        # to specify custom rules for certain paths (e.g. images and other assets,
-        # `/updater`, `/ocm-provider`, `/ocs-provider`), and thus
-        # `try_files $uri $uri/ /index.php$request_uri`
-        # always provides the desired behaviour.
-        index index.php index.html /index.php$request_uri;
-
-        # Rule borrowed from `.htaccess` to handle Microsoft DAV clients
-        location = / {
-            if ( $http_user_agent ~ ^DavClnt ) {
-                return 302 /remote.php/webdav/$is_args$args;
-            }
-        }
-
-        location = /robots.txt {
-            allow all;
-            log_not_found off;
-            access_log off;
-        }
-
-        # Make a regex exception for `/.well-known` so that clients can still
-        # access it despite the existence of the regex rule
-        # `location ~ /(\.|autotest|...)` which would otherwise handle requests
-        # for `/.well-known`.
-        location ^~ /.well-known {
-            # The rules in this block are an adaptation of the rules
-            # in `.htaccess` that concern `/.well-known`.
-
-            location = /.well-known/carddav { return 301 /remote.php/dav/; }
-            location = /.well-known/caldav  { return 301 /remote.php/dav/; }
-
-            location /.well-known/acme-challenge    { try_files $uri $uri/ =404; }
-            location /.well-known/pki-validation    { try_files $uri $uri/ =404; }
-
-            # Let Nextcloud's API for `/.well-known` URIs handle all other
-            # requests by passing them to the front-end controller.
-            return 301 /index.php$request_uri;
-        }
-
-        # Rules borrowed from `.htaccess` to hide certain paths from clients
-        location ~ ^/(?:build|tests|config|lib|3rdparty|templates|data)(?:$|/)  { return 404; }
-        location ~ ^/(?:\.|autotest|occ|issue|indie|db_|console)                { return 404; }
-
-        # Ensure this block, which passes PHP files to the PHP process, is above the blocks
-        # which handle static assets (as seen below). If this block is not declared first,
-        # then Nginx will encounter an infinite rewriting loop when it prepends `/index.php`
-        # to the URI, resulting in a HTTP 500 error response.
-        location ~ \.php(?:$|/) {
-            # Required for legacy support
-            rewrite ^/(?!index|remote|public|cron|core\/ajax\/update|status|ocs\/v[12]|updater\/.+|ocs-provider\/.+|.+\/richdocumentscode(_arm64)?\/proxy) /index.php$request_uri;
-
-            fastcgi_split_path_info ^(.+?\.php)(/.*)$;
-            set $path_info $fastcgi_path_info;
-
-            try_files $fastcgi_script_name =404;
-
-            include fastcgi_params;
-            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-            fastcgi_param PATH_INFO $path_info;
-            #fastcgi_param HTTPS on;
-
-            fastcgi_param modHeadersAvailable true;         # Avoid sending the security headers twice
-            fastcgi_param front_controller_active true;     # Enable pretty urls
-            fastcgi_pass php-handler;
-
-            fastcgi_intercept_errors on;
-            fastcgi_request_buffering off;
-
-            fastcgi_max_temp_file_size 0;
-        }
-
-        # Serve static files
-        location ~ \.(?:css|js|mjs|svg|gif|ico|jpg|png|webp|wasm|tflite|map|ogg|flac)$ {
-            try_files $uri /index.php$request_uri;
-            add_header Cache-Control "public, max-age=15778463$asset_immutable";
-            add_header Referrer-Policy                   "no-referrer"       always;
-            add_header X-Content-Type-Options            "nosniff"           always;
-            add_header X-Frame-Options                   "SAMEORIGIN"        always;
-            add_header X-Permitted-Cross-Domain-Policies "none"              always;
-            add_header X-Robots-Tag                      "noindex, nofollow" always;
-            add_header X-XSS-Protection                  "1; mode=block"     always;
-            access_log off;     # Optional: Don't log access to assets
-
-            location ~ \.wasm$ {
-                default_type application/wasm;
-            }
-        }
-
-        location ~ \.(otf|woff2?)$ {
-            try_files $uri /index.php$request_uri;
-            expires 7d;         # Cache-Control policy borrowed from `.htaccess`
-            access_log off;     # Optional: Don't log access to assets
-        }
-
-        # Rule borrowed from `.htaccess`
-        location /remote {
-            return 301 /remote.php$request_uri;
-        }
-
-        location / {
-            try_files $uri $uri/ /index.php$request_uri;
-        }
-    }
-}
- """
-
-# ─── Menu and Configuration Prompts ───────────────────────────
 
 def start_menu():
-    """
-    Displays a menu where the user first chooses the service (Nextcloud or Moodle)
-    and then selects whether to install or update. The user can also specify the base path.
-    """
+    """Shows the banner and asks for the base path of the installation."""
     art = r"""
     _   __     __        _       __     ____             __                ________    ____
    / | / /__  / /_____  (_)___  / /_   / __ \____  _____/ /_____  _____   / ____/ /   /  _/
@@ -482,275 +106,8 @@ def start_menu():
 /_/ |_/\___/\__/ /___/_/_/ /_/\__/  /_____/\____/\___/_/|_|\___/_/      \____/_____/___/   
     """
     console.print(art, style="bright_blue")
-    service = prompt([{
-        "type": "list",
-        "name": "service",
-        "message": "For which service would you like to perform the action?",
-        "choices": ["Nextcloud"],
-        "default": "Nextcloud"
-    }])
-    action = prompt([{
-        "type": "list",
-        "name": "action",
-        "message": "Install or Update?",
-        # "choices": ["install", "update"],
-        "choices": ["update"],
-        # "default": "install"
-        "default": "update"
-    }])
-    base_path = prompt_base_path()
-    return service["service"], action["action"], base_path
-
-def prompt_installation_settings():
-    """
-    Asks if automatic installation should be used and returns all necessary settings.
-    """
-    console.print("[bright_blue]Configuring services...[/bright_blue]")
-    auto_install = Confirm.ask("[bright_green]Start automatic installation?[/bright_green]", default=True)
-
-    if auto_install:
-        return {
-            "install_nextcloud": True,
-            "install_postgres": True,
-            "install_redis": True,
-            "install_nginx": True,
-            "postgres_password": generate_password(),
-            "nextcloud_db_user": "nextcloud",
-            "nextcloud_db_pass": generate_password(),
-            "redis_pass": generate_password(),
-            "nc_admin_user": "admin",
-            "nc_admin_pass": generate_password(),
-            # This value will later be replaced with the latest version.
-            "nc_fpm_version": None,
-        }
-    else:
-        install_postgres = Confirm.ask("[bright_green]Install PostgreSQL?[/bright_green]", default=True)
-        install_redis    = Confirm.ask("[bright_green]Install Redis?[/bright_green]", default=True)
-        install_nginx    = Confirm.ask("[bright_green]Install Nginx?[/bright_green]", default=True)
-        if Confirm.ask("[bright_yellow]Generate random passwords?[/bright_yellow]", default=True):
-            pg_pass = generate_password()
-            nc_db_user = "nextcloud"
-            nc_db_pass = generate_password()
-            redis_pass = generate_password()
-        else:
-            pg_pass = Prompt.ask("[bright_yellow]Postgres password[/bright_yellow]")
-            nc_db_user = Prompt.ask("[bright_yellow]Nextcloud DB user?[/bright_yellow]", default="nextcloud")
-            nc_db_pass = Prompt.ask("[bright_yellow]Nextcloud DB password[/bright_yellow]")
-            redis_pass = Prompt.ask("[bright_yellow]Redis password (optional)[/bright_yellow]", default="")
-        nc_admin_user = Prompt.ask("[bright_yellow]Nextcloud admin user?[/bright_yellow]", default="admin")
-        nc_admin_pass = Prompt.ask("[bright_yellow]Nextcloud admin password?[/bright_yellow]", default=generate_password())
-        return {
-            "install_nextcloud": True,
-            "install_postgres": install_postgres,
-            "install_redis": install_redis,
-            "install_nginx": install_nginx,
-            "postgres_password": pg_pass,
-            "nextcloud_db_user": nc_db_user,
-            "nextcloud_db_pass": nc_db_pass,
-            "redis_pass": redis_pass,
-            "nc_admin_user": nc_admin_user,
-            "nc_admin_pass": nc_admin_pass,
-            "nc_fpm_version": None,
-        }
-
-def prompt_nginx_ports():
-    """Prompts for custom HTTP/HTTPS ports for Nginx."""
-    console.print("\n[bright_blue]Configure Nginx ports...[/bright_blue]")
-    nginx_http_port = "8080"
-    nginx_https_port = "8443"
-    #if Confirm.ask("[bright_blue]Adjust HTTP/HTTPS ports?[/bright_blue]", default=False):
-       # nginx_http_port = Prompt.ask("[bright_yellow]HTTP port?[/bright_yellow]", default="8080")
-        #nginx_https_port = Prompt.ask("[bright_yellow]HTTPS port?[/bright_yellow]", default="8443")
-    return nginx_http_port, nginx_https_port
-
-# ─── Compose Services Creation ──────────────────────────────────
-
-def build_compose_services(settings, nginx_http_port, nginx_https_port, env_file, base_path):
-    """
-    Builds the dictionary for docker-compose.yml based on the settings.
-    Volume paths are set relative to the base path.
-    """
-    services = {}
-
-    # PostgreSQL Service
-    if settings["install_postgres"]:
-        postgres_versions = fetch_semver_versions(POSTGRES_REPO)
-        if Confirm.ask("[bright_blue]Postgres: Do you want to select a version?[/bright_blue]", default=True):
-            answer = prompt([{
-                "type": "list",
-                "name": "chosen",
-                "message": "Select a PostgreSQL version:",
-                "choices": postgres_versions,
-                "default": postgres_versions[0] if postgres_versions else "unknown"
-            }])
-            pg_version = answer["chosen"]
-        else:
-            pg_version = postgres_versions[0] if postgres_versions else "unknown"
-        console.print(f"[bright_green]Postgres version: {pg_version}[/bright_green]")
-        pg_service = {
-            "image": f"postgres:{pg_version}",
-            "restart": "unless-stopped",
-            "volumes": [f"{os.path.join(base_path, 'data', 'nc_postgres')}:/var/lib/postgresql/data:Z"],
-            "env_file": [env_file],
-            "healthcheck": postgres_healthcheck(settings["nextcloud_db_user"], "${POSTGRES_PASSWORD}")
-        }
-        pg_cname = maybe_container_name("postgres", pg_version)
-        if pg_cname:
-            pg_service["container_name"] = pg_cname
-        services["nextcloud-postgres"] = pg_service
-
-    # Redis Service
-    if settings["install_redis"]:
-        redis_versions = fetch_semver_versions(REDIS_REPO)
-        if Confirm.ask("[bright_blue]Redis: Do you want to select a version?[/bright_blue]", default=True):
-            answer = prompt([{
-                "type": "list",
-                "name": "chosen",
-                "message": "Select a Redis version:",
-                "choices": redis_versions,
-                "default": redis_versions[0] if redis_versions else "unknown"
-            }])
-            redis_version = answer["chosen"]
-        else:
-            redis_version = redis_versions[0] if redis_versions else "unknown"
-        console.print(f"[bright_green]Redis version: {redis_version}[/bright_green]")
-        redis_service = {
-            "image": f"redis:{redis_version}",
-            "restart": "unless-stopped",
-            "volumes": [f"{os.path.join(base_path, 'data', 'nc_redis')}:/data"],
-            "env_file": [env_file],
-            "command": ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASS}"]
-        }
-        redis_cname = maybe_container_name("redis", redis_version)
-        if redis_cname:
-            redis_service["container_name"] = redis_cname
-        services["nextcloud-redis"] = redis_service
-
-    # Nextcloud-FPM Service
-    if settings["install_nextcloud"]:
-        if Confirm.ask("[bright_blue]Nextcloud-FPM: Do you want to select a version from the suggestions?[/bright_blue]", default=True):
-            fpm_tags = fetch_nextcloud_fpm_versions()
-            if not fpm_tags:
-                console.print("[bright_red]No valid versions found – aborting update.[/bright_red]")
-                settings["nc_fpm_version"] = "unknown"
-            else:
-                answer = prompt([{
-                    "type": "list",
-                    "name": "chosen",
-                    "message": "Select a Nextcloud-FPM version:",
-                    "choices": fpm_tags,
-                    "default": fpm_tags[0]
-                }])
-                settings["nc_fpm_version"] = answer["chosen"]
-        else:
-            default_version = fetch_nextcloud_fpm_versions()
-            settings["nc_fpm_version"] = default_version[0] if default_version else "unknown"
-        nc_service = {
-            "image": f"nextcloud:{settings['nc_fpm_version']}",
-            "restart": "unless-stopped",
-            "env_file": [env_file],
-            "volumes": [
-                f"{os.path.join(base_path, 'data', 'nc_html')}:/var/www/html:z",
-                f"{os.path.join(base_path, 'data', 'nc_config')}:/var/www/html/config:z",
-                f"{os.path.join(base_path, 'data', 'nc_custom_apps')}:/var/www/html/custom_apps:z",
-                f"{os.path.join(base_path, 'data', 'nc_data')}:/var/www/html/data:z"
-            ],
-            "depends_on": {}
-        }
-        if settings["install_postgres"]:
-            nc_service["depends_on"]["nextcloud-postgres"] = {"condition": "service_healthy"}
-        if settings["install_redis"]:
-            nc_service["depends_on"]["nextcloud-redis"] = {"condition": "service_started"}
-        nc_cname = maybe_container_name("nextcloud-fpm", settings["nc_fpm_version"])
-        if nc_cname:
-            nc_service["container_name"] = nc_cname
-        services["nextcloud-fpm"] = nc_service
-
-    # Nginx Service
-    if settings["install_nginx"]:
-        nginx_versions = fetch_semver_versions(NGINX_REPO)
-        if Confirm.ask("[bright_blue]Nginx: Do you want to select a version?[/bright_blue]", default=True):
-            answer = prompt([{
-                "type": "list",
-                "name": "chosen",
-                "message": "Select an Nginx version:",
-                "choices": nginx_versions,
-                "default": nginx_versions[0] if nginx_versions else "unknown"
-            }])
-            nginx_version = answer["chosen"]
-        else:
-            nginx_version = nginx_versions[0] if nginx_versions else "unknown"
-        console.print(f"[bright_green]Nginx version: {nginx_version}[/bright_green]")
-        nginx_service = {
-            "restart": "unless-stopped",
-            "env_file": [env_file],
-            "ports": [f"{nginx_http_port}:80", f"{nginx_https_port}:443"],
-            "volumes": [f"{os.path.join(base_path, 'data', 'nc_html')}:/var/www/html:z"],
-            "image": "ghcr.io/netzint/nextcloud-nginx:latest",
-            "depends_on": {}
-        }
-        if settings["install_nextcloud"]:
-            nginx_service["depends_on"]["nextcloud-fpm"] = {"condition": "service_started"}
-        nginx_cname = maybe_container_name("nginx", nginx_version)
-        if nginx_cname:
-            nginx_service["container_name"] = nginx_cname
-        services["nextcloud-nginx"] = nginx_service
-
-    # Cron Service for Nextcloud (needs the same volumes as nextcloud-fpm)
-    if settings["install_nextcloud"]:
-        services["nextcloud-cron"] = {
-            "container_name": maybe_container_name("nextcloud-cron", settings["nc_fpm_version"]),
-            "image": f"nextcloud:{settings['nc_fpm_version']}",
-            "restart": "always",
-            "volumes": list(services["nextcloud-fpm"]["volumes"]),
-            "entrypoint": "/cron.sh",
-            "depends_on": dict(services["nextcloud-fpm"]["depends_on"]),
-        }
-
-    return {"services": services}
-
-# ─── Installation Process ─────────────────────────────────────────
-
-def run_installation(base_path):
-    """
-    Executes the installation process:
-      1. Reads settings.
-      2. Configures services including version selection.
-      3. Sets up the Nginx build folder and local directories.
-      4. Creates docker-compose.yml and nextcloud.env.
-      5. Starts the containers.
-    """
-    console.print("[bright_blue]🚀 Nextcloud-FPM Installation started[/bright_blue]\n")
-    settings = prompt_installation_settings()
-    nginx_http_port, nginx_https_port = prompt_nginx_ports()
-    setup_nginx_build_folder(base_path)
-    env_file = os.path.join(base_path, "nextcloud.env")
-    console.print("[bright_blue]Creating docker-compose.yml...[/bright_blue]")
-    compose_data = build_compose_services(settings, nginx_http_port, nginx_https_port, env_file, base_path)
-    create_local_directories(base_path)
-    write_compose_file(compose_data, base_path)
-    create_env_file(
-        env_file,
-        settings["postgres_password"],
-        settings["nextcloud_db_user"],
-        settings["nextcloud_db_pass"],
-        settings["redis_pass"],
-        settings["nc_admin_user"],
-        settings["nc_admin_pass"]
-    )
-    if Confirm.ask("\n[bright_blue]Do you want to start the containers now?[/bright_blue]", default=True):
-        console.print("[bright_blue]Starting containers...[/bright_blue]")
-        try:
-            if not run_compose(base_path, "up", "-d"):
-                return
-        except FileNotFoundError as err:
-            console.print(f"[bright_red]Docker not found: {err}[/bright_red]")
-            return
-        console.print("\n[bright_green]🚀 Containers started successfully![/bright_green]\n")
-    console.print(f"[bright_green]Nextcloud Admin URL:[/bright_green] http://localhost:{nginx_http_port}")
-    console.print(f"[bright_green]Nextcloud Admin User:[/bright_green] {settings['nc_admin_user']}")
-    console.print(f"[bright_green]Nextcloud Admin Password:[/bright_green] {settings['nc_admin_pass']}")
-    console.print("\n[bright_blue]Thank you for using Netzint CLI![/bright_blue]")
+    return Prompt.ask("[bright_blue]Base path of the Nextcloud installation[/bright_blue]",
+                      default=default_base_path())
 
 # ─── Update Process ───────────────────────────────────────────────
 
@@ -934,8 +291,8 @@ def wait_for_nextcloud_status(expected_version=None, container="nextcloud-fpm", 
     """
     Waits until Nextcloud is installed, out of maintenance mode, needs no DB upgrade
     and (if given) runs expected_version. The version check matters because the
-    container entrypoint first installs smbclient and only then syncs the new code –
-    until then `occ status` still reports the old version as ready.
+    container entrypoint first syncs the new code into the volume – until then
+    `occ status` still reports the old version as ready.
     Uses `occ status` inside the container, so it works independent of ports/certificates.
     Returns True when ready, False on timeout.
     """
@@ -1004,6 +361,60 @@ def backup_database(base_path):
     return True
 
 
+def fetch_nextcloud_images(base_path):
+    """
+    Provides the images for the Nextcloud services: builds them when the compose
+    file has a build section (repo layout, image with smbclient + FPM tuning,
+    base image refreshed with --pull), otherwise pulls them (older layouts).
+    Returns True on success.
+    """
+    try:
+        with open(os.path.join(base_path, "docker-compose.yml")) as f:
+            compose_services = (yaml.safe_load(f) or {}).get("services", {})
+    except (OSError, yaml.YAMLError) as e:
+        console.print(f"[bright_red]Cannot read docker-compose.yml: {e}[/bright_red]")
+        return False
+    present = [s for s in NC_SERVICES if s in compose_services]
+    to_build = [s for s in present if "build" in compose_services[s]]
+    to_pull = [s for s in present if s not in to_build]
+    if to_build:
+        console.print("[bright_blue]Building Nextcloud image (this can take a few minutes)...[/bright_blue]")
+        if not run_compose(base_path, "build", "--pull", *to_build):
+            return False
+    if to_pull:
+        console.print("[bright_blue]Pulling new images...[/bright_blue]")
+        if not run_compose(base_path, "pull", *to_pull):
+            return False
+    return True
+
+
+def sync_nextcloud_containers(base_path, installed_version):
+    """
+    Offers to rebuild/recreate the Nextcloud containers when the running
+    nextcloud-fpm container does not use the image defined in docker-compose.yml
+    (e.g. after `git pull` switched to the locally built image with smbclient).
+    """
+    result = subprocess.run(compose_base_cmd(base_path) + ["config", "--images"], cwd=base_path,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if result.returncode != 0:
+        return
+    try:
+        container = find_container("nextcloud-fpm")
+    except Exception:
+        return
+    if container is None:
+        return
+    running = container.attrs["Config"]["Image"]
+    if running in result.stdout.split():
+        return
+    console.print(f"[bright_yellow]nextcloud-fpm runs '{running}', but docker-compose.yml defines a different image.[/bright_yellow]")
+    if not Confirm.ask("[bright_blue]Build the image and recreate the containers now?[/bright_blue]", default=True):
+        return
+    if fetch_nextcloud_images(base_path) and run_compose(base_path, "up", "-d"):
+        if wait_for_nextcloud_status(installed_version):
+            console.print("[bright_green]Containers recreated with the current image.[/bright_green]")
+
+
 def run_update_process(base_path):
     """
     Executes the Nextcloud update process:
@@ -1028,6 +439,7 @@ def run_update_process(base_path):
 
     if not update_path:
         console.print("[bright_green]No newer version available for update.[/bright_green]")
+        sync_nextcloud_containers(base_path, installed_version)
         return
 
     console.print(f"[bright_blue]Update path: {installed_version} → {' → '.join(update_path)}[/bright_blue]")
@@ -1060,8 +472,7 @@ def run_update_process(base_path):
         console.rule(f"Update Step {step} of {total_steps}: Upgrading to version {next_version}")
         if not set_service_tag(base_path, NC_SERVICES, next_version):
             return
-        console.print("[bright_blue]Pulling new images...[/bright_blue]")
-        if not run_compose(base_path, "pull", *NC_SERVICES):
+        if not fetch_nextcloud_images(base_path):
             set_service_tag(base_path, NC_SERVICES, previous_version)
             console.print(f"[bright_yellow]Reverted to {previous_version}.[/bright_yellow]")
             return
@@ -1128,16 +539,8 @@ def run_update(base_path):
 # ─── Main ───────────────────────────────────────────────────────
 
 def main():
-    service, action, base_path = start_menu()
-    if service != "Nextcloud":
-        console.print("[bright_yellow]Moodle functionality is not yet implemented.[/bright_yellow]")
-        return
-    if action == "install":
-        run_installation(base_path)
-    elif action == "update":
-        run_update(base_path)
-    else:
-        console.print("[bright_yellow]Unknown action![/bright_yellow]")
+    base_path = start_menu()
+    run_update(base_path)
 
 if __name__ == "__main__":
     main()
