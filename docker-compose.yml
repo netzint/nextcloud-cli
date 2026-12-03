@@ -61,7 +61,7 @@ services:
       - CMD-SHELL
       - pg_isready -U nextcloud -d nextcloud -h 127.0.0.1 || exit 1
       timeout: 5s
-    image: postgres:16.8
+    image: postgres:${POSTGRES_VERSION:-16.8}
     restart: unless-stopped
     volumes:
     - ./data/nc_postgres:/var/lib/postgresql/data:Z
@@ -73,7 +73,7 @@ services:
     container_name: nextcloud-redis
     env_file:
     - ./nextcloud.env
-    image: redis:7.4.2
+    image: redis:${REDIS_VERSION:-7.4.2}
     restart: unless-stopped
     volumes:
     - ./data/nc_redis:/data

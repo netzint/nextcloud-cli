@@ -83,4 +83,4 @@ jobs:
       - name: Check smbclient extension and FPM config
         run: |
           docker run --rm --entrypoint php nextcloud-fpm-smb:test -m | grep -qx smbclient
-          docker run --rm --entrypoint php-fpm nextcloud-fpm-smb:test -tt 2>&1 | grep "pm.max_children = 24"
+          docker run --rm --entrypoint php-fpm nextcloud-fpm-smb:test -tt 2>&1 | grep "pm.max_children = 16"

@@ -28,10 +28,21 @@ RUN set -ex; \
     php -m | grep -qx smbclient
 
 # PHP-FPM-Prozesse. Das Basis-Image erlaubt nur 5 gleichzeitige Anfragen.
-# Alle Werte lassen sich in nextcloud.env überschreiben.
-ENV PHP_FPM_MAX_CHILDREN=24 \
-    PHP_FPM_START_SERVERS=6 \
-    PHP_FPM_MIN_SPARE_SERVERS=4 \
-    PHP_FPM_MAX_SPARE_SERVERS=12 \
+# Alle Werte lassen sich in nextcloud.env überschreiben; fpm-pool-env.sh
+# korrigiert ungültige Kombinationen beim Start.
+ENV PHP_FPM_MAX_CHILDREN=16 \
+    PHP_FPM_START_SERVERS=4 \
+    PHP_FPM_MIN_SPARE_SERVERS=2 \
+    PHP_FPM_MAX_SPARE_SERVERS=8 \
     PHP_FPM_MAX_REQUESTS=500
 COPY zz-tuning.conf /usr/local/etc/php-fpm.d/zz-tuning.conf
+COPY fpm-pool-env.sh /usr/local/bin/fpm-pool-env.sh
+RUN chmod 755 /usr/local/bin/fpm-pool-env.sh
+
+# Der Cron-Container überschreibt den Entrypoint mit /cron.sh, dort greift das nicht.
+ENTRYPOINT ["/usr/local/bin/fpm-pool-env.sh"]
+CMD ["php-fpm"]
+
+# Kopie der Build-Dateien: nextcloud-cli.py vergleicht sie mit dem Repo und
+# erkennt so, ob nach einem git pull neu gebaut werden muss.
+COPY . /usr/local/share/nextcloud-fpm-build/

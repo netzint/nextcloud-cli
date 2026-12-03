@@ -11,14 +11,18 @@ if [ -s "$CRT" ] && [ -s "$KEY" ]; then
     exit 0
 fi
 
-# Erste Domain aus NEXTCLOUD_TRUSTED_DOMAINS (kommt über nextcloud.env), sonst nextcloud.local
-CN=$(printf '%s' "${NEXTCLOUD_TRUSTED_DOMAINS:-}" | tr -d "\"'" | awk '{print $1}')
+# Erste Domain aus NEXTCLOUD_TRUSTED_DOMAINS (kommt über nextcloud.env), sonst nextcloud.local.
+# Nur Zeichen, die in einem Hostnamen vorkommen dürfen, max. 64 Zeichen.
+CN=$(printf '%s' "${NEXTCLOUD_TRUSTED_DOMAINS:-}" | tr -d "\"'" | awk '{print $1}' | tr -cd 'A-Za-z0-9.-' | cut -c1-64)
 CN=${CN:-nextcloud.local}
+
+gen() {
+    openssl req -quiet -x509 -nodes -newkey rsa:2048 -days 3650 \
+        -subj "/CN=$1" -addext "subjectAltName=DNS:$1,DNS:nextcloud.local" \
+        -keyout "$KEY" -out "$CRT"
+}
 
 echo "$0: erzeuge selbstsigniertes Zertifikat für $CN"
 umask 077
-openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
-    -subj "/CN=$CN" \
-    -addext "subjectAltName=DNS:$CN,DNS:nextcloud.local" \
-    -keyout "$KEY" -out "$CRT" 2>/dev/null
+gen "$CN" || { echo "$0: Fehler mit CN=$CN, nutze nextcloud.local" >&2; gen nextcloud.local; }
 chmod 644 "$CRT"

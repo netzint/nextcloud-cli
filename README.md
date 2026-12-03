@@ -176,9 +176,12 @@ The script will:
 - Build the update path: newest patch of the current major, then every following major in turn (majors are never skipped)
 - Optionally create a database backup in `backups/`
 - For every step: set `NEXTCLOUD_VERSION`, build the image (`docker compose build --pull`), restart, wait until Nextcloud is ready and run the `occ` repair commands
-- Offer optional updates for PostgreSQL and Redis (only within the same major version) and the nginx image
+- Offer optional updates for PostgreSQL and Redis (only within the same major version, stored as `POSTGRES_VERSION`/`REDIS_VERSION` in `nextcloud.env`) and the nginx image
+- Check that nginx is running with a valid configuration
+- Offer to remove Nextcloud images that are no longer used (about 1–2 GB each)
 
 If the build or download fails, `NEXTCLOUD_VERSION` is reset to the previous version.
+Versions are only written to `nextcloud.env`; the tracked `docker-compose.yml` is never modified, so `git pull` keeps working.
 
 ---
 
@@ -199,9 +202,22 @@ git pull
 python nextcloud-cli.py
 ```
 
+Bricht `git pull` wegen `docker-compose.yml` ab, hat eine ältere Version des Skripts dort
+Postgres-/Redis-Versionen eingetragen. Diese Versionen nach `nextcloud.env` übernehmen und die
+Datei zurücksetzen (sonst würde Postgres/Redis auf den Standard im Repo zurückfallen):
+
+```bash
+for svc in postgres redis; do
+  v=$(grep -oE "image: ${svc}:[0-9.]+" docker-compose.yml | cut -d: -f3)
+  [ -n "$v" ] && echo "$(echo $svc | tr a-z A-Z)_VERSION=$v" >> nextcloud.env
+done
+git checkout -- docker-compose.yml
+git pull
+```
+
 Gibt es kein Nextcloud-Update, erkennt das Skript, dass der laufende Container noch das
-alte Image nutzt, und bietet an, das neue Image zu bauen und die Container neu zu erstellen.
-Von Hand geht es so:
+alte Image nutzt (oder dass sich `nextcloud-fpm/` seit dem Bau geändert hat), und bietet an,
+das Image zu bauen und die Container neu zu erstellen. Von Hand geht es so:
 
 ```bash
 docker compose build --pull nextcloud-fpm nextcloud-cron
@@ -216,19 +232,19 @@ Mit Talk HPB danach einmal `./configure_talk_hpb.sh` ausführen (siehe unten).
 ## Leistung: PHP-FPM
 
 Das offizielle Nextcloud-Image erlaubt nur **5** gleichzeitige PHP-Anfragen. Das lokale
-Image setzt `pm.max_children=24`. Anpassen in `nextcloud.env`, danach
-`docker compose up -d nextcloud-fpm`:
+Image setzt `pm.max_children=16` (vorsichtig gewählt, passt auch auf kleine VMs). Bei mehr RAM
+in `nextcloud.env` erhöhen, danach `docker compose up -d nextcloud-fpm`:
 
 ```plaintext
-PHP_FPM_MAX_CHILDREN=24         # Faustregel: für PHP verfügbarer RAM / ca. 100 MB
-PHP_FPM_START_SERVERS=6
-PHP_FPM_MIN_SPARE_SERVERS=4
-PHP_FPM_MAX_SPARE_SERVERS=12
+PHP_FPM_MAX_CHILDREN=16         # Faustregel: für PHP verfügbarer RAM / ca. 100 MB (8 GB-Server: ~40)
+PHP_FPM_START_SERVERS=4
+PHP_FPM_MIN_SPARE_SERVERS=2
+PHP_FPM_MAX_SPARE_SERVERS=8
 PHP_FPM_MAX_REQUESTS=500
 ```
 
-Es muss gelten: `MIN_SPARE <= START <= MAX_SPARE <= MAX_CHILDREN`, sonst startet php-fpm nicht.
-Prüfen: `docker exec nextcloud-fpm php-fpm -tt 2>&1 | grep pm.max_children`
+Ungültige Kombinationen (z. B. `MAX_SPARE` größer als `MAX_CHILDREN`) werden beim Start
+automatisch korrigiert, die Korrektur steht in `docker logs nextcloud-fpm` (`fpm-pool-env: ...`).
 
 ---
 
@@ -236,7 +252,9 @@ Prüfen: `docker exec nextcloud-fpm php-fpm -tt 2>&1 | grep pm.max_children`
 
 Der nginx-Container erzeugt beim Start ein selbstsigniertes Zertifikat
 (CN = erste Domain aus `NEXTCLOUD_TRUSTED_DOMAINS`). Im Image und im Repo liegt kein
-privater Schlüssel mehr. Für ein eigenes Zertifikat beide Dateien mounten, z. B. in
+privater Schlüssel mehr. Das Zertifikat ändert sich bei jedem Neuerstellen des Containers.
+Der Reverse-Proxy darf es also nicht fest hinterlegt haben (Prüfung des Backend-Zertifikats
+aus oder ein eigenes Zertifikat). Für ein eigenes Zertifikat beide Dateien mounten, z. B. in
 `docker-compose.override.yml`:
 
 ```yaml
@@ -247,7 +265,8 @@ services:
       - ./certs/key.pem:/etc/ssl/private/nextcloud.local.key:ro
 ```
 
-nginx spricht HTTP/2. Das Image wird bei jedem Push auf `main` als `latest` und
+nginx spricht HTTP/2 und löst `nextcloud-fpm` zur Laufzeit über den Docker-DNS auf (ein neu
+erstellter fpm-Container mit neuer IP führt also nicht mehr zu 502). Das Image wird bei jedem Push auf `main` als `latest` und
 `sha-<commit>` veröffentlicht; für einen Rollback in `docker-compose.yml` den
 `sha-`-Tag eintragen.
 

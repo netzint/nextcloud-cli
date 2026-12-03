@@ -1,0 +1,2 @@
+# Versteckte Dateien nicht ins Image (nextcloud-cli.py ignoriert sie beim Vergleich ebenfalls)
+.*

@@ -114,6 +114,9 @@ def start_menu():
 NC_FPM_TAG = re.compile(r"^(\d+)\.(\d+)\.(\d+)-fpm$")
 SEMVER_TAG = re.compile(r"^\d+(\.\d+)+$")
 NC_SERVICES = ("nextcloud-fpm", "nextcloud-cron")
+NC_LOCAL_IMAGE = "localhost/nextcloud-fpm-smb"
+# ${VAR}, ${VAR:-default} or ${VAR-default} in an image reference
+ENV_REF = re.compile(r"\$\{(\w+)(?::?-([^}]*))?\}")
 
 
 def compose_base_cmd(base_path):
@@ -235,6 +238,21 @@ def detect_version(container_name):
     return version
 
 
+def read_env(env_path):
+    """Reads KEY=value lines of an env file into a dict (missing file -> empty dict)."""
+    values = {}
+    try:
+        with open(env_path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    values[key.strip()] = value.strip().strip("\"'")
+    except OSError:
+        pass
+    return values
+
+
 def set_env_value(env_path, key, value):
     """Sets KEY=value in an env file (replaces the existing line or appends it)."""
     with open(env_path) as f:
@@ -249,28 +267,47 @@ def set_env_value(env_path, key, value):
         f.write("\n".join(lines) + "\n")
 
 
+def load_compose_services(base_path):
+    """Returns the services dict of docker-compose.yml."""
+    with open(os.path.join(base_path, "docker-compose.yml")) as f:
+        return (yaml.safe_load(f) or {}).get("services", {})
+
+
+def resolve_image(base_path, service):
+    """Returns the image of a service with ${VAR} references resolved from nextcloud.env, or None."""
+    image = load_compose_services(base_path).get(service, {}).get("image")
+    if not image:
+        return None
+    env = {**read_env(os.path.join(base_path, "nextcloud.env")), **read_env(os.path.join(base_path, ".env"))}
+    return ENV_REF.sub(lambda m: env.get(m.group(1)) or os.environ.get(m.group(1)) or (m.group(2) or ""), image)
+
+
 def set_service_tag(base_path, services, new_tag):
     """
     Sets the image tag of the given services to new_tag.
-    If the images use ${NEXTCLOUD_VERSION} (repo layout), NEXTCLOUD_VERSION in
-    nextcloud.env is updated instead of rewriting docker-compose.yml.
-    Returns True on success.
+    If an image uses a variable (e.g. ${NEXTCLOUD_VERSION}-fpm, ${POSTGRES_VERSION:-16.8}),
+    the variable is set in nextcloud.env, so the tracked docker-compose.yml stays
+    unchanged and `git pull` keeps working. Otherwise docker-compose.yml is rewritten
+    (older layouts). Returns True on success.
     """
     compose_file = os.path.join(base_path, "docker-compose.yml")
     try:
+        compose_services = load_compose_services(base_path)
+        images = [compose_services[s]["image"] for s in services if s in compose_services]
+        refs = [(m, img) for img in images if (m := ENV_REF.search(img))]
+        if refs:
+            m, img = refs[0]
+            suffix = img[m.end():]  # e.g. "-fpm"
+            value = new_tag[:-len(suffix)] if suffix and new_tag.endswith(suffix) else new_tag
+            set_env_value(os.path.join(base_path, "nextcloud.env"), m.group(1), value)
+            console.print(f"[bright_green]{m.group(1)} set to {value} in nextcloud.env.[/bright_green]")
+            return True
         with open(compose_file) as f:
             compose_data = yaml.safe_load(f)
-        compose_services = compose_data.get("services", {})
-        images = [compose_services[s]["image"] for s in services if s in compose_services]
-        if any("${NEXTCLOUD_VERSION}" in img for img in images):
-            set_env_value(os.path.join(base_path, "nextcloud.env"), "NEXTCLOUD_VERSION",
-                          new_tag.replace("-fpm", ""))
-            console.print(f"[bright_green]NEXTCLOUD_VERSION set to {new_tag.replace('-fpm', '')} in nextcloud.env.[/bright_green]")
-            return True
         for s in services:
-            if s in compose_services:
-                repo = compose_services[s]["image"].rsplit(":", 1)[0]
-                compose_services[s]["image"] = f"{repo}:{new_tag}"
+            if s in compose_data["services"]:
+                repo = compose_data["services"][s]["image"].rsplit(":", 1)[0]
+                compose_data["services"][s]["image"] = f"{repo}:{new_tag}"
         with open(compose_file, "w") as f:
             yaml.dump(compose_data, f, default_flow_style=False, sort_keys=False)
         console.print(f"[bright_green]{', '.join(services)} set to {new_tag} in docker-compose.yml.[/bright_green]")
@@ -361,16 +398,16 @@ def backup_database(base_path):
     return True
 
 
-def fetch_nextcloud_images(base_path):
+def fetch_nextcloud_images(base_path, pull=True):
     """
     Provides the images for the Nextcloud services: builds them when the compose
     file has a build section (repo layout, image with smbclient + FPM tuning,
-    base image refreshed with --pull), otherwise pulls them (older layouts).
+    base image refreshed with --pull unless pull=False), otherwise pulls them
+    (older layouts).
     Returns True on success.
     """
     try:
-        with open(os.path.join(base_path, "docker-compose.yml")) as f:
-            compose_services = (yaml.safe_load(f) or {}).get("services", {})
+        compose_services = load_compose_services(base_path)
     except (OSError, yaml.YAMLError) as e:
         console.print(f"[bright_red]Cannot read docker-compose.yml: {e}[/bright_red]")
         return False
@@ -379,9 +416,9 @@ def fetch_nextcloud_images(base_path):
     to_pull = [s for s in present if s not in to_build]
     if to_build:
         console.print("[bright_blue]Building Nextcloud image (this can take a few minutes)...[/bright_blue]")
-        if not run_compose(base_path, "build", "--pull", *to_build):
+        if not run_compose(base_path, "build", *(["--pull"] if pull else []), *to_build):
             return False
-    if to_pull:
+    if to_pull and pull:
         console.print("[bright_blue]Pulling new images...[/bright_blue]")
         if not run_compose(base_path, "pull", *to_pull):
             return False
@@ -390,29 +427,115 @@ def fetch_nextcloud_images(base_path):
 
 def sync_nextcloud_containers(base_path, installed_version):
     """
-    Offers to rebuild/recreate the Nextcloud containers when the running
-    nextcloud-fpm container does not use the image defined in docker-compose.yml
-    (e.g. after `git pull` switched to the locally built image with smbclient).
+    Offers to recreate the containers when the running nextcloud-fpm container does
+    not use the current image from docker-compose.yml:
+      - a different image name (e.g. after `git pull` switched from nextcloud:X-fpm
+        to the locally built image with smbclient), or
+      - the same name, but the files in nextcloud-fpm/ differ from the copy the
+        image carries in /usr/local/share/nextcloud-fpm-build/.
     """
-    result = subprocess.run(compose_base_cmd(base_path) + ["config", "--images"], cwd=base_path,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    if result.returncode != 0:
-        return
     try:
+        expected = resolve_image(base_path, "nextcloud-fpm")
         container = find_container("nextcloud-fpm")
-    except Exception:
+        has_build = "build" in load_compose_services(base_path).get("nextcloud-fpm", {})
+    except Exception as e:
+        console.print(f"[bright_yellow]Could not compare the running image with docker-compose.yml: {e}[/bright_yellow]")
         return
-    if container is None:
+    if not expected or container is None:
         return
     running = container.attrs["Config"]["Image"]
-    if running in result.stdout.split():
+    if running != expected:
+        console.print(f"[bright_yellow]nextcloud-fpm runs '{running}', docker-compose.yml defines '{expected}'.[/bright_yellow]")
+        if not Confirm.ask("[bright_blue]Build the image and recreate the containers now?[/bright_blue]", default=True):
+            return
+        if not fetch_nextcloud_images(base_path):
+            return
+    else:
+        if not has_build or not build_files_changed(base_path, container):
+            return
+        console.print("[bright_yellow]nextcloud-fpm/ changed since the image was built (e.g. after git pull).[/bright_yellow]")
+        if not Confirm.ask("[bright_blue]Rebuild the image and recreate the containers now?[/bright_blue]", default=True):
+            return
+        if not fetch_nextcloud_images(base_path):
+            return
+    # current nginx image as well (needed for the include dir / http2 in nginx.conf)
+    run_compose(base_path, "pull", "nextcloud-nginx")
+    if not run_compose(base_path, "up", "-d"):
+        print_start_failure_hint()
         return
-    console.print(f"[bright_yellow]nextcloud-fpm runs '{running}', but docker-compose.yml defines a different image.[/bright_yellow]")
-    if not Confirm.ask("[bright_blue]Build the image and recreate the containers now?[/bright_blue]", default=True):
+    if wait_for_nextcloud_status(installed_version):
+        console.print("[bright_green]Containers recreated with the current image.[/bright_green]")
+
+
+def build_files_changed(base_path, container):
+    """
+    True when the files in nextcloud-fpm/ differ from the copy inside the running
+    image (/usr/local/share/nextcloud-fpm-build/). Images built before that copy
+    existed count as changed.
+    """
+    build_dir = os.path.join(base_path, "nextcloud-fpm")
+    try:
+        local = sorted(f for f in os.listdir(build_dir)
+                       if not f.startswith(".") and os.path.isfile(os.path.join(build_dir, f)))
+    except OSError:
+        return False
+    for name in local:
+        with open(os.path.join(build_dir, name), "rb") as f:
+            wanted = f.read()
+        result = container.exec_run(["cat", f"/usr/local/share/nextcloud-fpm-build/{name}"])
+        if result.exit_code != 0 or result.output != wanted:
+            return True
+    return False
+
+
+def print_start_failure_hint():
+    console.print("[bright_red]Containers could not be started. Check: docker compose ps / docker compose logs[/bright_red]")
+    console.print("[bright_yellow]NEXTCLOUD_VERSION in nextcloud.env already points to the new version. "
+                  "Database backups are in backups/.[/bright_yellow]")
+
+
+def check_nginx():
+    """Warns when nextcloud-nginx is not running or its configuration is invalid."""
+    time.sleep(3)
+    try:
+        container = find_container("nextcloud-nginx")
+    except Exception:
         return
-    if fetch_nextcloud_images(base_path) and run_compose(base_path, "up", "-d"):
-        if wait_for_nextcloud_status(installed_version):
-            console.print("[bright_green]Containers recreated with the current image.[/bright_green]")
+    if container is None or container.status != "running":
+        console.print("[bright_red]nextcloud-nginx is not running! Check: docker logs nextcloud-nginx[/bright_red]")
+        console.print("[bright_yellow]Often fixed by: docker compose pull nextcloud-nginx && docker compose up -d nextcloud-nginx[/bright_yellow]")
+        return
+    result = subprocess.run(["docker", "exec", "nextcloud-nginx", "nginx", "-t"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode != 0:
+        console.print("[bright_red]nginx configuration test failed:[/bright_red]")
+        console.print(result.stdout.strip(), markup=False)
+    else:
+        console.print("[bright_green]nginx is running, configuration OK.[/bright_green]")
+
+
+def remove_unused_nextcloud_images():
+    """Offers to delete Nextcloud images that no container uses anymore (each one is ~1-2 GB)."""
+    try:
+        client = docker.from_env()
+        used = {c.attrs.get("Image") for c in client.containers.list(all=True)}
+        old = [img for name in (NC_LOCAL_IMAGE, "nextcloud") for img in client.images.list(name=name)
+               if img.id not in used]
+    except Exception as e:
+        console.print(f"[bright_yellow]Could not list images: {e}[/bright_yellow]")
+        return
+    old = list({img.id: img for img in old}.values())
+    if not old:
+        return
+    tags = [t for img in old for t in img.tags] or [img.short_id for img in old]
+    if not Confirm.ask(f"[bright_blue]Remove {len(old)} unused Nextcloud image(s) ({', '.join(tags)})?[/bright_blue]", default=True):
+        return
+    for ref in tags:
+        try:
+            client.images.remove(ref)  # untags; layers still needed by other images stay
+        except Exception as e:
+            console.print(f"[bright_yellow]Could not remove {ref}: {e}[/bright_yellow]")
+    console.print("[bright_green]Unused images removed.[/bright_green]")
 
 
 def run_update_process(base_path):
@@ -478,6 +601,7 @@ def run_update_process(base_path):
             return
         console.print("[bright_blue]Restarting containers...[/bright_blue]")
         if not run_compose(base_path, "down") or not run_compose(base_path, "up", "-d"):
+            print_start_failure_hint()
             return
         if not wait_for_nextcloud_status(next_version):
             console.print("[bright_red]Stopping update. Check: docker logs nextcloud-fpm[/bright_red]")
@@ -533,6 +657,8 @@ def run_update(base_path):
         update_additional_container("postgres", POSTGRES_REPO, base_path)
         update_additional_container("redis", REDIS_REPO, base_path)
         update_nginx(base_path)
+    check_nginx()
+    remove_unused_nextcloud_images()
     console.print("\n[bright_blue]Update process completed. Thank you![/bright_blue]")
 
 
