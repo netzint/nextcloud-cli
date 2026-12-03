@@ -80,7 +80,7 @@ case $choice in
         DESCRIPTION="stündlich"
         ;;
     7)
-        CRON_JOB="$CRON_SCHEDULE $ONLYOFFICE_SCRIPT >> $LOG_DIR/onlyoffice_cron.log 2>&1"
+        CRON_JOB="*/5 * * * * cd \"$SCRIPT_DIR\" && \"$ONLYOFFICE_SCRIPT\" >> \"$LOG_DIR/onlyoffice_cron.log\" 2>&1"
         echo ""
         echo "Füge folgende Zeile manuell zu deinem Crontab hinzu:"
         echo "---"
@@ -98,7 +98,7 @@ case $choice in
 esac
 
 # Create the cron job entry
-CRON_JOB="$CRON_SCHEDULE cd $SCRIPT_DIR && $ONLYOFFICE_SCRIPT >> $LOG_DIR/onlyoffice_cron.log 2>&1"
+CRON_JOB="$CRON_SCHEDULE cd \"$SCRIPT_DIR\" && \"$ONLYOFFICE_SCRIPT\" >> \"$LOG_DIR/onlyoffice_cron.log\" 2>&1"
 
 # Check if cron job already exists
 EXISTING_CRON=$(crontab -l 2>/dev/null | grep -F "$ONLYOFFICE_SCRIPT")

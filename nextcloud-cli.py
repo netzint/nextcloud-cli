@@ -7,6 +7,8 @@ Dockerfile, etc.) are created exactly as in the original.
 """
 
 import os
+import re
+import json
 import time
 import secrets
 import requests
@@ -17,7 +19,6 @@ from packaging.version import Version, InvalidVersion
 from InquirerPy import prompt
 from rich.console import Console
 from rich.prompt import Prompt, Confirm
-from rich import print
 
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -248,9 +249,9 @@ def create_env_file(path, pg_pass, nc_db_user, nc_db_pass, redis_pass, nc_admin_
         f"REDIS_PASS={redis_pass}",
         f"NEXTCLOUD_ADMIN_USER={nc_admin_user}",
         f"NEXTCLOUD_ADMIN_PASSWORD={nc_admin_pass}",
-        f"NEXTCLOUD_TRUSTED_DOMAINS=",
-        f"POSTGRES_HOST=nextcloud-postgres",
-        f"REDIS_HOST=nextcoud-redis",
+        "NEXTCLOUD_TRUSTED_DOMAINS=",
+        "POSTGRES_HOST=nextcloud-postgres",
+        "REDIS_HOST=nextcloud-redis",
         ""
     ]
     try:
@@ -591,7 +592,7 @@ def build_compose_services(settings, nginx_http_port, nginx_https_port, env_file
             "restart": "unless-stopped",
             "volumes": [f"{os.path.join(base_path, 'data', 'nc_postgres')}:/var/lib/postgresql/data:Z"],
             "env_file": [env_file],
-            "healthcheck": postgres_healthcheck("nextcloud", "${POSTGRES_PASSWORD}")
+            "healthcheck": postgres_healthcheck(settings["nextcloud_db_user"], "${POSTGRES_PASSWORD}")
         }
         pg_cname = maybe_container_name("postgres", pg_version)
         if pg_cname:
@@ -685,7 +686,7 @@ def build_compose_services(settings, nginx_http_port, nginx_https_port, env_file
             "env_file": [env_file],
             "ports": [f"{nginx_http_port}:80", f"{nginx_https_port}:443"],
             "volumes": [f"{os.path.join(base_path, 'data', 'nc_html')}:/var/www/html:z"],
-            "image": "ghcr.io/nextcloud-cli/nextcloud-nginx:latest",
+            "image": "ghcr.io/netzint/nextcloud-nginx:latest",
             "depends_on": {}
         }
         if settings["install_nextcloud"]:
@@ -695,19 +696,16 @@ def build_compose_services(settings, nginx_http_port, nginx_https_port, env_file
             nginx_service["container_name"] = nginx_cname
         services["nextcloud-nginx"] = nginx_service
 
-    # Cron Service for Nextcloud
-    cron_service = {
-        "container_name": maybe_container_name("nextcloud-cron", settings["nc_fpm_version"]),
-        "image": f"nextcloud:{settings['nc_fpm_version']}",
-        "restart": "always",
-        "volumes": [f"{os.path.join(base_path, 'data', 'nc_html')}:/var/www/html:z"],
-        "entrypoint": "/cron.sh",
-        "depends_on": {
-            "nextcloud-postgres": {"condition": "service_healthy"},
-            "nextcloud-redis": {"condition": "service_started"}
+    # Cron Service for Nextcloud (needs the same volumes as nextcloud-fpm)
+    if settings["install_nextcloud"]:
+        services["nextcloud-cron"] = {
+            "container_name": maybe_container_name("nextcloud-cron", settings["nc_fpm_version"]),
+            "image": f"nextcloud:{settings['nc_fpm_version']}",
+            "restart": "always",
+            "volumes": list(services["nextcloud-fpm"]["volumes"]),
+            "entrypoint": "/cron.sh",
+            "depends_on": dict(services["nextcloud-fpm"]["depends_on"]),
         }
-    }
-    services["nextcloud-cron"] = cron_service
 
     return {"services": services}
 
@@ -740,14 +738,13 @@ def run_installation(base_path):
         settings["nc_admin_user"],
         settings["nc_admin_pass"]
     )
-    compose_file = os.path.join(base_path, "docker-compose.yml")
     if Confirm.ask("\n[bright_blue]Do you want to start the containers now?[/bright_blue]", default=True):
         console.print("[bright_blue]Starting containers...[/bright_blue]")
         try:
-            subprocess.run(["docker-compose", "-f", compose_file, "up", "-d"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        except subprocess.CalledProcessError as err:
-            console.print(f"[bright_red]Failed to start containers. Error: {err}[/bright_red]")
+            if not run_compose(base_path, "up", "-d"):
+                return
+        except FileNotFoundError as err:
+            console.print(f"[bright_red]Docker not found: {err}[/bright_red]")
             return
         console.print("\n[bright_green]🚀 Containers started successfully![/bright_green]\n")
     console.print(f"[bright_green]Nextcloud Admin URL:[/bright_green] http://localhost:{nginx_http_port}")
@@ -757,115 +754,283 @@ def run_installation(base_path):
 
 # ─── Update Process ───────────────────────────────────────────────
 
-def detect_version(service_substring):
+NC_FPM_TAG = re.compile(r"^(\d+)\.(\d+)\.(\d+)-fpm$")
+SEMVER_TAG = re.compile(r"^\d+(\.\d+)+$")
+NC_SERVICES = ("nextcloud-fpm", "nextcloud-cron")
+
+
+def compose_base_cmd(base_path):
     """
-    Detects the version of the running Nextcloud Docker image based on a substring
-    in the container name (e.g., "nextcloud-fpm").
+    Returns the docker compose command for the installation in base_path.
+    Uses `docker compose` (v2) if available, otherwise `docker-compose` (v1).
+    Includes docker-compose.talk-hpb.yml when Talk HPB is set up, so that the
+    nginx config mount and the HPB container survive an update.
     """
+    if subprocess.run(["docker", "compose", "version"], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        cmd = ["docker", "compose"]
+    else:
+        cmd = ["docker-compose"]
+    cmd += ["-f", os.path.join(base_path, "docker-compose.yml")]
+    # ${NEXTCLOUD_VERSION} is read from .env (symlink to nextcloud.env in the repo layout)
+    nc_env = os.path.join(base_path, "nextcloud.env")
+    if not os.path.exists(os.path.join(base_path, ".env")) and os.path.exists(nc_env):
+        cmd += ["--env-file", nc_env]
+    hpb_file = os.path.join(base_path, "docker-compose.talk-hpb.yml")
+    if os.path.exists(hpb_file) and os.path.exists(os.path.join(base_path, "talk-hpb.env")):
+        cmd += ["-f", hpb_file]
+    return cmd
+
+
+def run_compose(base_path, *args):
+    """Runs a docker compose command in base_path. Returns True on success, prints stderr on failure."""
+    cmd = compose_base_cmd(base_path) + list(args)
+    result = subprocess.run(cmd, cwd=base_path, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        console.print(f"[bright_red]Command failed: {' '.join(cmd)}[/bright_red]")
+        if result.stderr:
+            console.print(result.stderr.strip(), markup=False)
+        return False
+    return True
+
+
+def fetch_tags(docker_repo, name_filter):
+    """Returns all tag names of docker_repo containing name_filter (Docker Hub name filter)."""
+    tags = []
+    url = f"https://hub.docker.com/v2/repositories/{docker_repo}/tags"
+    params = {"page_size": 100, "name": name_filter}
+    for _ in range(MAX_PAGE):
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        tags += [item.get("name", "") for item in data.get("results", [])]
+        url, params = data.get("next"), None
+        if not url:
+            break
+    return tags
+
+
+def latest_nextcloud_fpm_for_major(major):
+    """Returns the newest 'X.Y.Z-fpm' tag of the given Nextcloud major, or None."""
+    candidates = [t for t in fetch_tags(NEXTCLOUD_REPO, f"{major}.")
+                  if (m := NC_FPM_TAG.match(t)) and int(m.group(1)) == major]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda t: Version(t.replace("-fpm", "")))
+
+
+def latest_semver_for_major(docker_repo, major):
+    """Returns the newest plain SemVer tag (e.g. '16.16') of the given major, or None."""
+    candidates = [t for t in fetch_tags(docker_repo, f"{major}.")
+                  if SEMVER_TAG.match(t) and Version(t).major == major]
+    if not candidates:
+        return None
+    return max(candidates, key=Version)
+
+
+def build_update_path(installed_version):
+    """
+    Builds the sequential update path starting at installed_version: the newest
+    patch release of the current major, then the newest release of every following
+    major. Nextcloud does not support skipping majors, so a missing major aborts.
+    """
+    installed = Version(installed_version.replace("-fpm", ""))
+    newest = fetch_nextcloud_fpm_versions()
+    if not newest:
+        raise RuntimeError("Could not fetch Nextcloud versions from Docker Hub.")
+    latest_major = Version(newest[0].replace("-fpm", "")).major
+    path = []
+    for major in range(installed.major, latest_major + 1):
+        tag = latest_nextcloud_fpm_for_major(major)
+        if tag is None:
+            raise RuntimeError(f"No release found for Nextcloud {major} – refusing to skip a major version.")
+        if Version(tag.replace("-fpm", "")) > installed:
+            path.append(tag)
+    return path
+
+
+def find_container(name):
+    """Returns the running container with exactly this name (fallback: name contains it), or None."""
     client = docker.from_env()
+    containers = client.containers.list()
+    for container in containers:
+        if container.name == name:
+            return container
+    for container in containers:
+        if name in container.name:
+            return container
+    return None
+
+
+def detect_version(container_name):
+    """Detects the image tag of the running container (e.g. '30.0.8-fpm')."""
     try:
-        for container in client.containers.list():
-            if service_substring in container.name:
-                image = container.attrs["Config"]["Image"]
-                version = image.split(":")[-1]
-                console.print(f"[bright_green]Version for '{service_substring}': {version}[/bright_green]")
-                return version
-        console.print(f"[bright_red]Container with '{service_substring}' not found![/bright_red]")
-        return "unknown"
+        container = find_container(container_name)
     except Exception as e:
         console.print(f"[bright_red]Error detecting version: {e}[/bright_red]")
         return "unknown"
+    if container is None:
+        console.print(f"[bright_red]Container '{container_name}' not found![/bright_red]")
+        return "unknown"
+    version = container.attrs["Config"]["Image"].rsplit(":", 1)[-1]
+    console.print(f"[bright_green]Version of '{container_name}': {version}[/bright_green]")
+    return version
 
-def update_docker_compose_images(new_version, service, base_path):
+
+def set_env_value(env_path, key, value):
+    """Sets KEY=value in an env file (replaces the existing line or appends it)."""
+    with open(env_path) as f:
+        lines = f.read().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(f"{key}="):
+            lines[i] = f"{key}={value}"
+            break
+    else:
+        lines.append(f"{key}={value}")
+    with open(env_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def set_service_tag(base_path, services, new_tag):
     """
-    Updates the image for the specified service (e.g., nextcloud-fpm or nextcloud-cron)
-    in the docker-compose.yml (located in the base path) to new_version.
+    Sets the image tag of the given services to new_tag.
+    If the images use ${NEXTCLOUD_VERSION} (repo layout), NEXTCLOUD_VERSION in
+    nextcloud.env is updated instead of rewriting docker-compose.yml.
+    Returns True on success.
     """
     compose_file = os.path.join(base_path, "docker-compose.yml")
     try:
-        with open(compose_file, "r") as file:
-            compose_data = yaml.safe_load(file)
-        if service in compose_data.get("services", {}):
-            compose_data["services"][service]["image"] = f"nextcloud:{new_version}"
-        with open(compose_file, "w") as file:
-            yaml.dump(compose_data, file, default_flow_style=False)
-        console.print(f"[bright_green]{service} updated to version {new_version} in docker-compose file.[/bright_green]")
+        with open(compose_file) as f:
+            compose_data = yaml.safe_load(f)
+        compose_services = compose_data.get("services", {})
+        images = [compose_services[s]["image"] for s in services if s in compose_services]
+        if any("${NEXTCLOUD_VERSION}" in img for img in images):
+            set_env_value(os.path.join(base_path, "nextcloud.env"), "NEXTCLOUD_VERSION",
+                          new_tag.replace("-fpm", ""))
+            console.print(f"[bright_green]NEXTCLOUD_VERSION set to {new_tag.replace('-fpm', '')} in nextcloud.env.[/bright_green]")
+            return True
+        for s in services:
+            if s in compose_services:
+                repo = compose_services[s]["image"].rsplit(":", 1)[0]
+                compose_services[s]["image"] = f"{repo}:{new_tag}"
+        with open(compose_file, "w") as f:
+            yaml.dump(compose_data, f, default_flow_style=False, sort_keys=False)
+        console.print(f"[bright_green]{', '.join(services)} set to {new_tag} in docker-compose.yml.[/bright_green]")
+        return True
     except Exception as e:
-        console.print(f"[bright_red]Error updating docker-compose file for {service}: {e}[/bright_red]")
+        console.print(f"[bright_red]Error updating image tag for {', '.join(services)}: {e}[/bright_red]")
+        return False
 
-def wait_for_nextcloud_status():
+
+def occ(container, *args, capture=False):
+    """Runs an occ command as www-data in the given container."""
+    return subprocess.run(["docker", "exec", "--user", "www-data", container, "php", "occ", *args],
+                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True)
+
+
+def wait_for_nextcloud_status(expected_version=None, container="nextcloud-fpm", timeout=1800):
     """
-    Periodically checks Nextcloud status via HTTP and waits until Nextcloud is ready.
-    The raw status output is not displayed.
+    Waits until Nextcloud is installed, out of maintenance mode, needs no DB upgrade
+    and (if given) runs expected_version. The version check matters because the
+    container entrypoint first installs smbclient and only then syncs the new code –
+    until then `occ status` still reports the old version as ready.
+    Uses `occ status` inside the container, so it works independent of ports/certificates.
+    Returns True when ready, False on timeout.
     """
-    status_ready = False
+    expected = expected_version.replace("-fpm", "") if expected_version else None
     console.print("[bright_blue]Waiting for Nextcloud to be ready...[/bright_blue]")
-    while not status_ready:
-        try:
-            resp = requests.get("https://localhost/status.php", timeout=10, verify=False)
-            if ('"installed":true' in resp.text and
-                '"maintenance":false' in resp.text and
-                '"needsDbUpgrade":false' in resp.text):
-                status_ready = True
-            else:
-                time.sleep(30)
-        except Exception:
-            time.sleep(30)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = occ(container, "status", "--output=json", capture=True)
+        if result.returncode == 0:
+            try:
+                status = json.loads(result.stdout)
+                version_ok = expected is None or status.get("versionstring") == expected
+                if (version_ok and status.get("installed") and not status.get("maintenance")
+                        and not status.get("needsDbUpgrade")):
+                    return True
+            except json.JSONDecodeError:
+                pass
+        time.sleep(10)
+    console.print(f"[bright_red]Nextcloud was not ready after {timeout // 60} minutes.[/bright_red]")
+    return False
 
-def run_occ_commands(container_id):
-    """Runs Nextcloud OCC commands inside the container."""
-    try:
-        subprocess.run(["docker", "exec", "--user", "www-data", "-it", container_id, "php", "occ", "db:add-missing-indices"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        time.sleep(60)
-        subprocess.run(["docker", "exec", "--user", "www-data", "-it", container_id, "php", "occ", "maintenance:repair", "--include-expensive"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        time.sleep(60)
-        subprocess.run(["docker", "exec", "--user", "www-data", "-it", container_id, "php", "occ", "upgrade"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    except subprocess.CalledProcessError as err:
-        console.print(f"[bright_red]Error running OCC commands: {err}[/bright_red]")
 
-def get_container_id(service_substring):
-    """
-    Returns the container ID for a container whose name contains the given substring.
-    """
-    client = docker.from_env()
+def run_occ_commands(container="nextcloud-fpm"):
+    """Runs the post-update OCC commands and reports each failure."""
+    commands = [
+        ("upgrade",),
+        ("db:add-missing-indices",),
+        ("db:add-missing-columns",),
+        ("db:add-missing-primary-keys",),
+        ("maintenance:repair", "--include-expensive"),
+    ]
+    ok = True
+    for args in commands:
+        console.print(f"[bright_blue]occ {' '.join(args)}[/bright_blue]")
+        result = occ(container, *args, capture=True)
+        if result.returncode != 0:
+            ok = False
+            console.print(f"[bright_red]occ {' '.join(args)} failed:[/bright_red]")
+            console.print((result.stderr or result.stdout).strip(), markup=False)
+    return ok
+
+
+def backup_database(base_path):
+    """Writes a pg_dump of the Nextcloud database to base_path/backups. Returns True on success."""
+    backup_dir = os.path.join(base_path, "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    target = os.path.join(backup_dir, f"nextcloud-db-{time.strftime('%Y%m%d-%H%M%S')}.sql")
+    console.print(f"[bright_blue]Creating database backup: {target}[/bright_blue]")
     try:
-        for container in client.containers.list():
-            if service_substring in container.name:
-                return container.id
-        console.print(f"[bright_red]Container with '{service_substring}' not found![/bright_red]")
-        return None
-    except Exception as e:
-        console.print(f"[bright_red]Error retrieving container ID: {e}[/bright_red]")
-        return None
+        with open(target, "w") as f:
+            result = subprocess.run(
+                ["docker", "exec", "nextcloud-postgres", "sh", "-c",
+                 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'],
+                stdout=f, stderr=subprocess.PIPE, text=True)
+        failed = result.returncode != 0 or os.path.getsize(target) == 0
+        reason = result.stderr.strip()
+    except OSError as e:
+        failed, reason = True, str(e)
+    if failed:
+        if os.path.exists(target):
+            os.remove(target)
+        console.print(f"[bright_red]Backup failed: {reason}[/bright_red]")
+        return False
+    os.chmod(target, 0o600)
+    console.print("[bright_green]Database backup created.[/bright_green]")
+    return True
+
 
 def run_update_process(base_path):
     """
     Executes the Nextcloud update process:
-      1. Detects the currently installed version (by searching for "nextcloud-fpm").
-      2. Builds the update path (only major updates).
-      3. Asks whether to update to the latest version or to a specific target version.
-         Note: Even when updating to a specific version, major upgrades are applied sequentially.
-      4. Performs the update step-by-step with clear messages.
+      1. Detects the currently installed version.
+      2. Builds the update path (newest patch of the current major, then major by major).
+      3. Asks whether to update to the latest or a specific target version.
+      4. Optionally backs up the database, then updates step by step.
     """
+    if not os.path.exists(os.path.join(base_path, "docker-compose.yml")):
+        console.print(f"[bright_red]No docker-compose.yml found in {base_path}.[/bright_red]")
+        return
+
     installed_version = detect_version("nextcloud-fpm")
-    available_versions = fetch_nextcloud_fpm_versions()
-    update_path = []
     try:
-        for version in available_versions:
-            if Version(version.replace("-fpm", "")) > Version(installed_version.replace("-fpm", "")):
-                update_path.append(version)
+        update_path = build_update_path(installed_version)
+    except InvalidVersion:
+        console.print(f"[bright_red]Cannot parse installed version '{installed_version}'.[/bright_red]")
+        return
     except Exception as e:
-        console.print(f"[bright_red]Error comparing versions: {e}[/bright_red]")
+        console.print(f"[bright_red]Error building update path: {e}[/bright_red]")
         return
 
     if not update_path:
         console.print("[bright_green]No newer version available for update.[/bright_green]")
         return
 
-    # Choose update mode
+    console.print(f"[bright_blue]Update path: {installed_version} → {' → '.join(update_path)}[/bright_blue]")
     update_mode = prompt([{
         "type": "list",
         "name": "mode",
@@ -875,83 +1040,75 @@ def run_update_process(base_path):
     }])["mode"]
 
     if update_mode == "Update to a specific version":
-        answer = prompt([{
+        target_version = prompt([{
             "type": "list",
             "name": "target",
             "message": "Select the target version for Nextcloud update:",
             "choices": update_path,
             "default": update_path[-1]
-        }])
-        target_version = answer["target"]
-        # Filter update_path to only include versions up to the target
-        update_path = [v for v in update_path if Version(v.replace("-fpm", "")) <= Version(target_version.replace("-fpm", ""))]
-        console.print(f"[bright_blue]Update will proceed sequentially up to version {target_version}.[/bright_blue]")
-    else:
-        console.print("[bright_blue]Update will proceed sequentially up to the latest version.[/bright_blue]")
+        }])["target"]
+        update_path = update_path[:update_path.index(target_version) + 1]
 
-    # Sort the update path in ascending order (major-by-major update)
-    update_path = sorted(update_path, key=lambda v: Version(v.replace("-fpm", "")))
+    if Confirm.ask("[bright_blue]Create a database backup before updating?[/bright_blue]", default=True):
+        if not backup_database(base_path) and not Confirm.ask(
+                "[bright_yellow]Backup failed. Continue anyway?[/bright_yellow]", default=False):
+            return
+
     total_steps = len(update_path)
-    if total_steps == 0:
-        console.print("[bright_green]No update steps are required.[/bright_green]")
-        return
+    previous_version = installed_version
+    for step, next_version in enumerate(update_path, start=1):
+        console.rule(f"Update Step {step} of {total_steps}: Upgrading to version {next_version}")
+        if not set_service_tag(base_path, NC_SERVICES, next_version):
+            return
+        console.print("[bright_blue]Pulling new images...[/bright_blue]")
+        if not run_compose(base_path, "pull", *NC_SERVICES):
+            set_service_tag(base_path, NC_SERVICES, previous_version)
+            console.print(f"[bright_yellow]Reverted to {previous_version}.[/bright_yellow]")
+            return
+        console.print("[bright_blue]Restarting containers...[/bright_blue]")
+        if not run_compose(base_path, "down") or not run_compose(base_path, "up", "-d"):
+            return
+        if not wait_for_nextcloud_status(next_version):
+            console.print("[bright_red]Stopping update. Check: docker logs nextcloud-fpm[/bright_red]")
+            return
+        if not run_occ_commands():
+            console.print("[bright_yellow]Some OCC commands failed – please check the output above.[/bright_yellow]")
+        previous_version = next_version
+        console.print(f"[bright_green]Update step {step} completed: Nextcloud upgraded to version {next_version}.[/bright_green]")
 
-    compose_file = os.path.join(base_path, "docker-compose.yml")
-    step_counter = 1
-    for next_version in update_path:
-        console.rule(f"Update Step {step_counter} of {total_steps}: Upgrading to version {next_version}")
-        print("[bright_blue]Stopping containers...[/bright_blue]")
-        try:
-            subprocess.run(["docker", "compose", "down"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        except subprocess.CalledProcessError as err:
-            console.print(f"[bright_red]Failed to stop containers: {err}[/bright_red]")
-            return
-        time.sleep(30)
-        update_docker_compose_images(next_version, "nextcloud-fpm", base_path)
-        update_docker_compose_images(next_version, "nextcloud-cron", base_path)
-        print("[bright_blue]Starting containers...[/bright_blue]")
-        try:
-            subprocess.run(["docker", "compose", "up", "-d"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        except subprocess.CalledProcessError as err:
-            console.print(f"[bright_red]Failed to start containers: {err}[/bright_red]")
-            return
-        time.sleep(60)
-        wait_for_nextcloud_status()
-        container_id = get_container_id("nextcloud-fpm")
-        if container_id is not None:
-            run_occ_commands(container_id)
-        else:
-            console.print("[bright_red]Nextcloud-FPM container not found![/bright_red]")
-        console.print(f"[bright_green]Update step {step_counter} completed: Nextcloud upgraded to version {next_version}.[/bright_green]")
-        step_counter += 1
 
 def update_additional_container(service_key, docker_repo, base_path):
     """
-    Updates an additional container (e.g., Postgres, Redis, or Nginx):
-      - Detects the currently installed version (based on the container name, e.g., "nextcloud-postgres")
-      - Fetches the latest available version from Docker Hub
-      - Asks if an update should be performed and then updates the service separately.
+    Updates Postgres or Redis to the newest release of the *same major version*.
+    Major upgrades are not offered: a new Postgres major cannot read the old data
+    directory and needs a dump/restore (pg_upgrade).
     """
-    current = detect_version(f"nextcloud-{service_key}")
-    versions = fetch_semver_versions(docker_repo)
-    if not versions:
-        console.print(f"[bright_red]No valid versions found for {service_key}.[/bright_red]")
+    name = f"nextcloud-{service_key}"
+    current = detect_version(name)
+    try:
+        current_ver = Version(current)
+    except InvalidVersion:
+        console.print(f"[bright_yellow]{service_key.capitalize()}: tag '{current}' is not a version – skipped.[/bright_yellow]")
         return
-    latest_version = versions[0]
-    if Version(latest_version) <= Version(current):
-        console.print(f"[bright_green]{service_key.capitalize()} is already up-to-date (version {current}).[/bright_green]")
+    try:
+        latest = latest_semver_for_major(docker_repo, current_ver.major)
+    except Exception as e:
+        console.print(f"[bright_red]Error fetching versions for {service_key}: {e}[/bright_red]")
         return
-    if Confirm.ask(f"[bright_blue]Do you want to update {service_key.capitalize()} from version {current} to {latest_version}?[/bright_blue]", default=True):
-        compose_file = os.path.join(base_path, "docker-compose.yml")
-        try:
-            update_docker_compose_images(latest_version, f"nextcloud-{service_key}", base_path)
-            subprocess.run(["docker-compose", "-f", compose_file, "up", "-d", f"nextcloud-{service_key}"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            console.print(f"[bright_green]{service_key.capitalize()} updated successfully to version {latest_version}.[/bright_green]")
-        except subprocess.CalledProcessError as err:
-            console.print(f"[bright_red]Failed to update {service_key.capitalize()}: {err}[/bright_red]")
+    if latest is None or Version(latest) <= current_ver:
+        console.print(f"[bright_green]{service_key.capitalize()} is already up-to-date within major {current_ver.major} (version {current}).[/bright_green]")
+        return
+    if Confirm.ask(f"[bright_blue]Update {service_key.capitalize()} from {current} to {latest}?[/bright_blue]", default=True):
+        if set_service_tag(base_path, (name,), latest) and run_compose(base_path, "up", "-d", name):
+            console.print(f"[bright_green]{service_key.capitalize()} updated to {latest}.[/bright_green]")
+
+
+def update_nginx(base_path):
+    """Pulls the current nginx image (ghcr.io/netzint/nextcloud-nginx:latest) and recreates the container."""
+    if Confirm.ask("[bright_blue]Pull the latest Nginx image and recreate the container?[/bright_blue]", default=True):
+        if run_compose(base_path, "pull", "nextcloud-nginx") and run_compose(base_path, "up", "-d", "nextcloud-nginx"):
+            console.print("[bright_green]Nginx updated.[/bright_green]")
+
 
 def run_update(base_path):
     """
@@ -964,8 +1121,9 @@ def run_update(base_path):
     if Confirm.ask("[bright_blue]Do you also want to update the additional containers (Postgres, Redis, Nginx)?[/bright_blue]", default=False):
         update_additional_container("postgres", POSTGRES_REPO, base_path)
         update_additional_container("redis", REDIS_REPO, base_path)
-        update_additional_container("nginx", NGINX_REPO, base_path)
+        update_nginx(base_path)
     console.print("\n[bright_blue]Update process completed. Thank you![/bright_blue]")
+
 
 # ─── Main ───────────────────────────────────────────────────────
 

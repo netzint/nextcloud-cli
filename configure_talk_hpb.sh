@@ -42,7 +42,7 @@ fi
 # Domain aus nextcloud.env holen falls vorhanden
 if [ -f "./nextcloud.env" ]; then
     # Versuche verschiedene Quellen für die Domain
-    NC_DOMAIN_FROM_ENV=$(grep -E "^NEXTCLOUD_TRUSTED_DOMAINS=" ./nextcloud.env | cut -d'=' -f2 | head -1)
+    NC_DOMAIN_FROM_ENV=$(grep -E "^NEXTCLOUD_TRUSTED_DOMAINS=" ./nextcloud.env | head -1 | cut -d'=' -f2- | tr -d "\"'" | awk '{print $1}')
 
     # Falls nextcloud.local oder leer, versuche NEXTCLOUD_URL
     if [ -z "$NC_DOMAIN_FROM_ENV" ] || [ "$NC_DOMAIN_FROM_ENV" = "nextcloud.local" ]; then
