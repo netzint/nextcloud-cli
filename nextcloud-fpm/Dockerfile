@@ -22,7 +22,7 @@ RUN set -ex; \
         | cut -d: -f1 \
         | sort -u \
         | xargs -rt apt-mark manual; \
-    apt-get install -y --no-install-recommends smbclient; \
+    apt-get install -y --no-install-recommends smbclient libfcgi-bin; \
     apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
     rm -rf /var/lib/apt/lists/* /tmp/pear; \
     php -m | grep -qx smbclient
@@ -34,8 +34,13 @@ ENV PHP_FPM_MAX_CHILDREN=16 \
     PHP_FPM_START_SERVERS=4 \
     PHP_FPM_MIN_SPARE_SERVERS=2 \
     PHP_FPM_MAX_SPARE_SERVERS=8 \
-    PHP_FPM_MAX_REQUESTS=500
+    PHP_FPM_MAX_REQUESTS=500 \
+    PHP_OPCACHE_MEMORY_CONSUMPTION=256 \
+    PHP_APCU_SHM_SIZE=128M
 COPY zz-tuning.conf /usr/local/etc/php-fpm.d/zz-tuning.conf
+# Wird nach den ini-Dateien des Basis-Images geladen. JIT, APCu als lokaler Cache
+# und Redis für Sperren sind dort schon aktiv (Redis über REDIS_HOST).
+COPY zz-nextcloud-tuning.ini /usr/local/etc/php/conf.d/zz-nextcloud-tuning.ini
 COPY fpm-pool-env.sh /usr/local/bin/fpm-pool-env.sh
 RUN chmod 755 /usr/local/bin/fpm-pool-env.sh
 

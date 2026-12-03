@@ -6,10 +6,11 @@
 3. [Installing Nextcloud](#installing-nextcloud)
 4. [Updating Nextcloud](#updating-nextcloud)
 5. [Umstellung bestehender Installationen (smbclient-Image)](#umstellung-bestehender-installationen-smbclient-image)
-6. [Leistung: PHP-FPM](#leistung-php-fpm)
-7. [Zertifikat zwischen Reverse-Proxy und nginx](#zertifikat-zwischen-reverse-proxy-und-nginx)
-8. [OnlyOffice Document Server Integration](#onlyoffice-document-server-integration)
-9. [Nextcloud Talk High Performance Backend (Optional)](#nextcloud-talk-high-performance-backend-optional)
+6. [Backup and rollback](#backup-and-rollback)
+7. [Leistung: PHP-FPM](#leistung-php-fpm)
+8. [Zertifikat zwischen Reverse-Proxy und nginx](#zertifikat-zwischen-reverse-proxy-und-nginx)
+9. [OnlyOffice Document Server Integration](#onlyoffice-document-server-integration)
+10. [Nextcloud Talk High Performance Backend (Optional)](#nextcloud-talk-high-performance-backend-optional)
 
 ---
 
@@ -128,7 +129,7 @@ deactivate
    ```
 3. **Edit `nextcloud.env`**
    ```plaintext
-   NEXTCLOUD_VERSION=30.0.17          # Nextcloud version (without "-fpm")
+   NEXTCLOUD_VERSION=34.0.6           # Nextcloud version (without "-fpm"), see "stable" on Docker Hub
    NEXTCLOUD_ADMIN_PASSWORD=YOUR_SECURE_PASSWORD
    POSTGRES_PASSWORD=YOUR_SECURE_PASSWORD
    NEXTCLOUD_TRUSTED_DOMAINS=your.domain.com
@@ -174,7 +175,7 @@ python nextcloud-cli.py
 The script will:
 - Detect the currently installed Nextcloud version
 - Build the update path: newest patch of the current major, then every following major in turn (majors are never skipped)
-- Optionally create a database backup in `backups/`
+- Optionally create a backup in `backups/<timestamp>-<version>/` (see [Backup and rollback](#backup-and-rollback))
 - For every step: set `NEXTCLOUD_VERSION`, build the image (`docker compose build --pull`), restart, wait until Nextcloud is ready and run the `occ` repair commands
 - Offer optional updates for PostgreSQL and Redis (only within the same major version, stored as `POSTGRES_VERSION`/`REDIS_VERSION` in `nextcloud.env`) and the nginx image
 - Check that nginx is running with a valid configuration
@@ -229,6 +230,27 @@ Mit Talk HPB danach einmal `./configure_talk_hpb.sh` ausführen (siehe unten).
 
 ---
 
+## Backup and rollback
+
+Vor dem Update fragt `nextcloud-cli.py` nach einem Backup. Nextcloud geht dafür kurz in
+den Wartungsmodus, damit Datenbank und Dateien zusammenpassen. Ergebnis in
+`backups/<zeitstempel>-<version>/`:
+
+| Datei | Inhalt |
+|---|---|
+| `database.sql.gz` | Dump der Nextcloud-Datenbank |
+| `files.tar.gz` | `/var/www/html` ohne `data/`: Code, `config/`, Apps, Themes (ca. 200 MB) |
+| `RESTORE.txt` | die genauen Befehle, um auf genau diese Version zurückzugehen |
+
+Die **Benutzerdateien** (`data/nc_data/data`) sind nicht enthalten. Updates verändern sie
+nicht, gegen Plattenschäden braucht es trotzdem ein eigenes Backup (z. B. Snapshot der VM).
+Alte Backups werden nicht automatisch gelöscht; bei Bedarf `backups/` aufräumen.
+
+Zurückgehen: `cat backups/<ordner>/RESTORE.txt` und die Befehle der Reihe nach ausführen.
+Der Ablauf wurde mit einem Update 30 → 31 und Rückkehr auf 30 getestet.
+
+---
+
 ## Leistung: PHP-FPM
 
 Das offizielle Nextcloud-Image erlaubt nur **5** gleichzeitige PHP-Anfragen. Das lokale
@@ -245,6 +267,22 @@ PHP_FPM_MAX_REQUESTS=500
 
 Ungültige Kombinationen (z. B. `MAX_SPARE` größer als `MAX_CHILDREN`) werden beim Start
 automatisch korrigiert, die Korrektur steht in `docker logs nextcloud-fpm` (`fpm-pool-env: ...`).
+
+Caches: Das offizielle Image nutzt bereits OPcache mit JIT, APCu als lokalen Cache und
+Redis für verteilten Cache und Dateisperren (über `REDIS_HOST`). Das lokale Image vergrößert
+nur die Speicher:
+
+```plaintext
+PHP_OPCACHE_MEMORY_CONSUMPTION=256   # Standard des Basis-Images: 128
+PHP_APCU_SHM_SIZE=128M               # Standard: 32M
+```
+
+Healthchecks: `nextcloud-fpm` fragt php-fpm direkt ab (`/fpm-ping`), `nextcloud-nginx`
+prüft sich selbst über `http://127.0.0.1/nginx-health`. Der Zustand steht in
+`docker compose ps` (`healthy`/`unhealthy`). Während eines Updates zeigt `nextcloud-fpm`
+bis zu 15 Minuten „starting“, weil erst Code kopiert und die Datenbank migriert wird.
+nginx wartet bewusst nicht auf `healthy`, sonst würde `docker compose up -d` während
+langer Updates hängen bleiben.
 
 ---
 

@@ -9,6 +9,7 @@ New installations are set up manually, see README.md.
 """
 
 import os
+import gzip
 import re
 import json
 import time
@@ -373,29 +374,108 @@ def run_occ_commands(container="nextcloud-fpm"):
     return ok
 
 
-def backup_database(base_path):
-    """Writes a pg_dump of the Nextcloud database to base_path/backups. Returns True on success."""
-    backup_dir = os.path.join(base_path, "backups")
-    os.makedirs(backup_dir, exist_ok=True)
-    target = os.path.join(backup_dir, f"nextcloud-db-{time.strftime('%Y%m%d-%H%M%S')}.sql")
-    console.print(f"[bright_blue]Creating database backup: {target}[/bright_blue]")
+RESTORE_TEMPLATE = """Wiederherstellung von Nextcloud {version} (Backup {stamp})
+=================================================================
+
+Enthalten: Datenbank (database.sql.gz) und alles unter /var/www/html außer
+data/ (Code, config/, apps/, custom_apps/, themes/) in files.tar.gz.
+NICHT enthalten: die Benutzerdateien in data/nc_data/data. Updates ändern sie
+nicht, für den Fall eines Plattenschadens braucht es trotzdem ein eigenes Backup.
+
+Im Installationsordner ({base_path}) ausführen:
+
+  cd {base_path}
+  B=backups/{name}
+
+  # 1. Alles stoppen (mit Talk HPB bei allen docker-compose-Befehlen
+  #    -f docker-compose.yml -f docker-compose.talk-hpb.yml angeben)
+  docker compose down
+
+  # 2. Version zurücksetzen und Image bauen
+  sed -i 's/^NEXTCLOUD_VERSION=.*/NEXTCLOUD_VERSION={version}/' nextcloud.env
+  docker compose build nextcloud-fpm nextcloud-cron
+
+  # 3. Code und Konfiguration zurückspielen (data/ bleibt unberührt). Läuft im
+  #    Nextcloud-Image, damit die Dateien wieder www-data gehören.
+  docker compose run --rm --no-deps -v "$PWD/$B:/backup:ro" --entrypoint sh nextcloud-fpm \\
+    -c 'cd /var/www/html && find . -mindepth 1 -maxdepth 1 ! -name data -exec rm -rf {{}} + && tar xzf /backup/files.tar.gz \\
+        && find . -mindepth 1 -maxdepth 1 ! -name data -exec chown -R www-data:www-data {{}} + && chown www-data:www-data .'
+
+  # 4. Datenbank zurückspielen
+  docker compose up -d nextcloud-postgres
+  sleep 10
+  docker exec nextcloud-postgres sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+  gunzip -c $B/database.sql.gz | docker exec -i nextcloud-postgres sh -c 'psql -q -U "$POSTGRES_USER" "$POSTGRES_DB"' > /dev/null
+
+  # 5. Starten und Wartungsmodus beenden (das Backup wurde im Wartungsmodus erstellt)
+  docker compose up -d
+  until docker exec --user www-data nextcloud-fpm php occ status >/dev/null 2>&1; do sleep 5; done
+  docker exec --user www-data nextcloud-fpm php occ maintenance:mode --off
+  docker exec --user www-data nextcloud-fpm php occ status
+"""
+
+
+def stream_to_file(cmd, target, compress=False):
+    """Runs cmd and writes its stdout (gzip-compressed if compress) to target. Returns (ok, error)."""
     try:
-        with open(target, "w") as f:
-            result = subprocess.run(
-                ["docker", "exec", "nextcloud-postgres", "sh", "-c",
-                 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'],
-                stdout=f, stderr=subprocess.PIPE, text=True)
-        failed = result.returncode != 0 or os.path.getsize(target) == 0
-        reason = result.stderr.strip()
+        with open(target, "wb") as raw:
+            os.chmod(target, 0o600)
+            out = gzip.GzipFile(fileobj=raw, mode="wb") if compress else raw
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            written = 0
+            for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
+                out.write(chunk)
+                written += len(chunk)
+            stderr = proc.stderr.read()
+            if compress:
+                out.close()
+        if proc.wait() != 0 or written == 0:
+            return False, stderr.decode(errors="replace").strip() or "empty output"
+        return True, ""
     except OSError as e:
-        failed, reason = True, str(e)
-    if failed:
-        if os.path.exists(target):
-            os.remove(target)
-        console.print(f"[bright_red]Backup failed: {reason}[/bright_red]")
+        return False, str(e)
+
+
+def backup_installation(base_path, version):
+    """
+    Full backup before an update, in base_path/backups/<timestamp>-<version>/:
+      - database.sql.gz  pg_dump of the Nextcloud database
+      - files.tar.gz     /var/www/html without data/ (code, config, apps, themes)
+      - RESTORE.txt      exact commands to roll back to this version
+    Nextcloud is in maintenance mode while the backup runs, so database and
+    files match. Returns True on success.
+    """
+    version = version.replace("-fpm", "")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name = f"{stamp}-{version}"
+    backup_dir = os.path.join(base_path, "backups", name)
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    console.print(f"[bright_blue]Creating backup in {backup_dir} (maintenance mode on)...[/bright_blue]")
+
+    occ("nextcloud-fpm", "maintenance:mode", "--on")
+    try:
+        ok, err = stream_to_file(
+            ["docker", "exec", "nextcloud-postgres", "sh", "-c",
+             'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'],
+            os.path.join(backup_dir, "database.sql.gz"), compress=True)
+        if ok:
+            ok, err = stream_to_file(
+                ["docker", "exec", "nextcloud-fpm", "tar", "-C", "/var/www/html",
+                 "--exclude=./data", "-czf", "-", "."],
+                os.path.join(backup_dir, "files.tar.gz"))
+    finally:
+        occ("nextcloud-fpm", "maintenance:mode", "--off")
+
+    if not ok:
+        console.print(f"[bright_red]Backup failed: {err}[/bright_red]")
+        subprocess.run(["rm", "-rf", backup_dir])
         return False
-    os.chmod(target, 0o600)
-    console.print("[bright_green]Database backup created.[/bright_green]")
+    with open(os.path.join(backup_dir, "RESTORE.txt"), "w") as f:
+        f.write(RESTORE_TEMPLATE.format(version=version, stamp=stamp, name=name,
+                                        base_path=os.path.abspath(base_path)))
+    size = sum(os.path.getsize(os.path.join(backup_dir, n)) for n in os.listdir(backup_dir))
+    console.print(f"[bright_green]Backup created ({size / 1024 / 1024:.0f} MB). "
+                  f"Rollback instructions: {os.path.join(backup_dir, 'RESTORE.txt')}[/bright_green]")
     return True
 
 
@@ -492,7 +572,7 @@ def build_files_changed(base_path, container):
 def print_start_failure_hint():
     console.print("[bright_red]Containers could not be started. Check: docker compose ps / docker compose logs[/bright_red]")
     console.print("[bright_yellow]NEXTCLOUD_VERSION in nextcloud.env already points to the new version. "
-                  "Database backups are in backups/.[/bright_yellow]")
+                  "To roll back, follow RESTORE.txt in the newest folder under backups/.[/bright_yellow]")
 
 
 def check_nginx():
@@ -588,8 +668,9 @@ def run_update_process(base_path):
         }])["target"]
         update_path = update_path[:update_path.index(target_version) + 1]
 
-    if Confirm.ask("[bright_blue]Create a database backup before updating?[/bright_blue]", default=True):
-        if not backup_database(base_path) and not Confirm.ask(
+    console.print("[bright_blue]The backup contains database, code and configuration, not the user files in data/.[/bright_blue]")
+    if Confirm.ask("[bright_blue]Create a backup before updating?[/bright_blue]", default=True):
+        if not backup_installation(base_path, installed_version) and not Confirm.ask(
                 "[bright_yellow]Backup failed. Continue anyway?[/bright_yellow]", default=False):
             return
 
